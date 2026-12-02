@@ -238,9 +238,11 @@ def _still_loading(value):
     """A llama.cpp router list with a model still loading: asked again next snapshot,
     since "loaded" may not move the processes or the VRAM any further."""
     rows = value.get("data") if isinstance(value, dict) else None
+    # All rows, as llamacpp_server_models() filters before it takes MAX_MODELS
+    # (a router lists unloaded models too); the reply is capped at HTTP_LIMIT.
     return isinstance(rows, list) and any(
         isinstance(row, dict) and isinstance(row.get("status"), dict) and row["status"].get("value") == "loading"
-        for row in rows[:MAX_MODELS])
+        for row in rows)
 
 
 def list_json(runtime, port, path, pids, vram, probe=False, now=None):
@@ -268,7 +270,8 @@ def list_json(runtime, port, path, pids, vram, probe=False, now=None):
     if value is not None:
         failures, delay = 0, (INTERVAL if _still_loading(value) else LIST_EVERY)
     else:
-        failures = min((entry["failures"] if entry is not None and entry["pids"] == pids else 0) + 1, 16)
+        # A fresh change starts the count again, like the port's backoff it cleared.
+        failures = min((0 if changed else entry["failures"]) + 1, 16)
         delay = min(BACKOFF_MAX, INTERVAL * 2 ** failures)
     next_try = after + delay
     if value is None and port in _down:
@@ -1113,9 +1116,10 @@ def lmstudio_models(processes, fetch=None):
 def vllm_port(processes):
     """The API port from the `vllm serve` command line (default 8000)."""
     for _, _, cmdline in processes:
-        match = re.search(r"--port[=\s]+(\d{1,5})(?!\d)", cmdline)
-        if match and 1 <= int(match.group(1)) <= 65535:
-            return int(match.group(1))
+        ports = [int(match.group(1)) for match in re.finditer(r"--port[=\s]+(\d{1,5})(?!\d)", cmdline[:65536])]
+        ports = [port for port in ports if 1 <= port <= 65535]
+        if ports:
+            return ports[-1]  # the last --port wins, as in vLLM's own argument parser
     return 8000
 
 
@@ -1507,7 +1511,10 @@ def main(argv=None):
         except BrokenPipeError:
             return 0
         except Exception as exc:  # keep streaming; the bar shows stale data otherwise
-            print(encode({"error": str(exc)[:200]}), flush=True)
+            try:
+                print(encode({"error": str(exc)[:200]}), flush=True)
+            except BrokenPipeError:
+                return 0
         if once:
             return 0
         wait_until_next(commands, last)

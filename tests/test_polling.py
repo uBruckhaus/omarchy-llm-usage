@@ -335,5 +335,34 @@ class ReviewRoundOneTest(Base):
             (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written, mon.context_memory) = saved
 
 
+class ReviewRoundTwoTest(Base):
+    def test_vram_steps_while_the_port_is_closed_do_not_pile_up_backoff(self):
+        state = {"up": False}
+        mon.http_json = lambda port, path: (self.requests.append(path) or ({"data": [{"id": "m"}]} if state["up"] else None))
+        now = 1000.0
+        for step in range(8):  # a vLLM server loading shards: VRAM grows, port still closed
+            mon.list_json("vllm", 8000, "/v1/models", (5,), step * GIB, now=now)
+            now += mon.INTERVAL
+        entry = mon._lists[("vllm", 8000, "/v1/models")]
+        self.assertLessEqual(entry["next"] - (now - mon.INTERVAL), 2 * mon.INTERVAL)
+        state["up"] = True  # weights loaded (no further VRAM step), port opens
+        found = None
+        for _ in range(3):
+            now += mon.INTERVAL
+            found = mon.list_json("vllm", 8000, "/v1/models", (5,), 7 * GIB + 100, now=now) or found
+        self.assertIsNotNone(found)
+
+    def test_a_loading_row_after_many_unloaded_ones_still_counts(self):
+        rows = [{"id": f"u{i}", "status": {"value": "unloaded"}} for i in range(20)]
+        rows.append({"id": "m", "status": {"value": "loading"}})
+        self.assertTrue(mon._still_loading({"data": rows}))
+        self.assertFalse(mon._still_loading({"data": rows[:-1]}))
+        self.assertFalse(mon._still_loading({"data": "x"}))
+
+    def test_the_last_valid_vllm_port_wins(self):
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port 99999 --port 8123")]), 8123)
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port 8001 --port 8002")]), 8002)
+
+
 if __name__ == "__main__":
     unittest.main()
