@@ -364,5 +364,43 @@ class ReviewRoundTwoTest(Base):
         self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port 8001 --port 8002")]), 8002)
 
 
+class ReviewRoundThreeTest(Base):
+    def test_a_late_snapshot_still_reads_a_new_interval(self):
+        read, write = os.pipe()
+        try:
+            os.set_blocking(read, False)
+            mon.INTERVAL = 2.0
+            os.write(write, b"interval 4\n")   # the panel closed during a slow snapshot
+            start = time.monotonic()
+            mon.wait_until_next(mon.Commands(read), start - 3.0)  # 3 s late for 2 s, 1 s early for 4 s
+            self.assertEqual(mon.INTERVAL, 4.0)
+            self.assertGreater(time.monotonic() - start, 0.7)  # the longer interval is kept
+        finally:
+            os.close(read)
+            os.close(write)
+
+    def test_a_late_snapshot_with_nothing_waiting_returns_at_once(self):
+        read, write = os.pipe()
+        try:
+            os.set_blocking(read, False)
+            mon.INTERVAL = 2.0
+            start = time.monotonic()
+            mon.wait_until_next(mon.Commands(read), start - 3.0)
+            self.assertLess(time.monotonic() - start, 0.5)
+        finally:
+            os.close(read)
+            os.close(write)
+
+    def test_list_times_do_not_drift_with_the_request_time(self):
+        def slow(port, path):
+            self.requests.append(path)
+            return {"models": []}
+        mon.http_json = slow
+        snapshots = [1000.0 + 60.0 * n for n in range(5)]
+        for start in snapshots:
+            mon.list_json("ollama", 11434, "/api/ps", (3,), 0, now=start + 0.3)  # 0.3 s into each snapshot
+        self.assertEqual(len(self.requests), 5)  # every minute, not every second minute
+
+
 if __name__ == "__main__":
     unittest.main()

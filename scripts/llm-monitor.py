@@ -112,9 +112,14 @@ BACKOFF_MAX = 300.0
 _down = {}  # port -> (failed connections in a row, monotonic time of the next try)
 
 
+# Snapshots come INTERVAL seconds apart, give or take the time the requests before
+# took; a wait that ends within this much of the next snapshot counts as over.
+TIMING_GRACE = 0.5
+
+
 def port_waiting(port, now=None):
     entry = _down.get(port)
-    return entry is not None and (time.monotonic() if now is None else now) < entry[1]
+    return entry is not None and (time.monotonic() if now is None else now) + TIMING_GRACE < entry[1]
 
 
 def port_failed(port, now=None):
@@ -256,7 +261,7 @@ def list_json(runtime, port, path, pids, vram, probe=False, now=None):
     key = (runtime, port, path)
     entry = _lists.get(key)
     changed = entry is None or entry["pids"] != pids or abs(vram - entry["vram"]) >= LIST_VRAM_STEP
-    if not changed and clock < entry["next"]:
+    if not changed and clock + TIMING_GRACE < entry["next"]:
         return entry["value"]
     if changed:
         port_answered(port)  # a server that just started or loaded a model: try it now
@@ -266,14 +271,14 @@ def list_json(runtime, port, path, pids, vram, probe=False, now=None):
         entry["next"] = max(entry["next"], _down[port][1])
         return entry["value"]
     value = http_json(port, path) if not probe or port_open(port) else None
-    after = time.monotonic() if now is None else now
     if value is not None:
-        failures, delay = 0, (INTERVAL if _still_loading(value) else LIST_EVERY)
+        # A model still loading: asked again at the very next snapshot.
+        failures, delay = 0, (0.0 if _still_loading(value) else LIST_EVERY)
     else:
         # A fresh change starts the count again, like the port's backoff it cleared.
         failures = min((0 if changed else entry["failures"]) + 1, 16)
         delay = min(BACKOFF_MAX, INTERVAL * 2 ** failures)
-    next_try = after + delay
+    next_try = clock + delay  # from before the request, so its own duration adds no drift
     if value is None and port in _down:
         next_try = max(next_try, _down[port][1])
     _lists[key] = {"value": value, "next": next_try, "pids": pids, "vram": vram, "failures": failures}
@@ -1465,22 +1470,25 @@ def wait_until_next(commands, last):
     a new interval counts from `last`, so a shorter one may end the wait at once."""
     while True:
         remaining = last + INTERVAL - time.monotonic()
-        if remaining <= 0:
-            return
         if commands is None or commands.fd is None:
+            if remaining <= 0:
+                return
             time.sleep(remaining)
             continue
+        # Look at stdin even when the snapshot took the whole interval, so a new
+        # interval or a refresh written meanwhile is not left for one more snapshot.
         try:
-            ready, _, _ = select.select([commands.fd], [], [], remaining)
+            ready, _, _ = select.select([commands.fd], [], [], max(0.0, remaining))
         except (OSError, ValueError):
             commands.fd = None
             continue
-        if not ready:
-            continue
-        refresh = False
-        for line in commands.lines() or ():  # every line counts, also after a refresh
-            refresh = apply_command(line) or refresh
-        if refresh:
+        if ready:
+            refresh = False
+            for line in commands.lines() or ():  # every line counts, also after a refresh
+                refresh = apply_command(line) or refresh
+            if refresh:
+                return
+        if remaining <= 0 and (not ready or last + INTERVAL - time.monotonic() <= 0):
             return
 
 
@@ -1495,8 +1503,9 @@ def main(argv=None):
     if not once:
         try:
             fd = sys.stdin.fileno()
-            os.set_blocking(fd, False)
-            commands = Commands(fd)
+            if not os.isatty(fd):  # the bar's pipe; a terminal is left as it is
+                os.set_blocking(fd, False)
+                commands = Commands(fd)
         except (AttributeError, OSError, ValueError):  # no usable stdin: fixed interval
             commands = None
     try:
