@@ -366,6 +366,56 @@ Panel {
                 }
               }
 
+              // How often the collector asks the runtimes while the panel is closed
+              // (BarWidget.refreshSetting); open, it runs every 2 s.
+              Column {
+                width: parent.width
+                spacing: Style.space(4)
+                Row {
+                  spacing: Style.space(10)
+                  Text {
+                    id: refreshLabel
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: root.settingsLabelWidth
+                    textFormat: Text.PlainText
+                    text: root.t("refreshInterval")
+                    wrapMode: Text.WordWrap
+                    color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                  }
+                  CompactDropdown {
+                    id: refreshPicker
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: fitWidth
+                    fontSize: Style.font.caption
+                    rowHeight: refreshLabel.implicitHeight + Style.space(6)
+                    popupRowHeight: refreshLabel.implicitHeight + Style.space(8)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: (root.hostWidget ? root.hostWidget.refreshChoices : [2, 5, 10, 30, 60])
+                      .map(function(seconds) { return { value: String(seconds), label: root.t("refreshEvery", [seconds]) } })
+                    value: String(root.hostWidget ? root.hostWidget.refreshSetting : 5)
+                    onChanged: function(picked) {
+                      if (root.hostWidget) root.hostWidget.setRefreshInterval(Number(picked))
+                      refreshPicker.value = Qt.binding(function() { return String(root.hostWidget ? root.hostWidget.refreshSetting : 5) })
+                    }
+                  }
+                }
+                Text {
+                  x: root.settingsLabelWidth + Style.space(10)
+                  width: parent.width - x
+                  textFormat: Text.PlainText
+                  text: root.t("refreshIntervalHint")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
               // Corners of the cards and controls; "Like windows" is Hyprland's rounding.
               Column {
                 width: parent.width

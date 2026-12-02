@@ -93,6 +93,27 @@ Ui.BarWidget {
   function setCorners(code) { saveSetting("corners", Corners.choice(code), "windows") }
   function setScreenshotKey(on) { saveSetting("screenshotKey", on === true, true) }
 
+  // Refresh interval (settings page): seconds between the collector's snapshots while
+  // the panel is closed, stored as "refreshInterval" (the default 5 s as no key). While
+  // the panel is open the collector runs every 2 s (live figures) and is asked for fresh
+  // model lists on opening; see scripts/llm-monitor.py (main, list_json).
+  readonly property var refreshChoices: [2, 5, 10, 30, 60]
+  readonly property int refreshDefault: 5
+  readonly property int refreshSetting: {
+    var value = Number(root.setting("refreshInterval", refreshDefault))
+    return refreshChoices.indexOf(value) >= 0 ? value : refreshDefault
+  }
+  readonly property int pollInterval: root.opened ? Math.min(2, refreshSetting) : refreshSetting
+  function setRefreshInterval(seconds) {
+    var value = Number(seconds)
+    saveSetting("refreshInterval", refreshChoices.indexOf(value) >= 0 ? value : refreshDefault, refreshDefault)
+  }
+  function sendInterval() {
+    if (collector.running) collector.write("interval " + root.pollInterval + "\n")
+  }
+  onPollIntervalChanged: sendInterval()
+  onOpenedChanged: if (root.opened && collector.running) collector.write("refresh\n")
+
   readonly property string barText: {
     if (!active) return "󰘚"
     // "!" marks model memory that was evicted from VRAM (overcommitted GPU).
@@ -117,12 +138,15 @@ Ui.BarWidget {
     return primary.runtime + (primary.model ? " · " + primary.model : "") + "\n" + (busy ? t("generatingDot") : "") + context + speed + vram
   }
 
-  // One collector streams a JSON snapshot every two seconds. It never starts
-  // a runtime; it only reads /proc, sysfs and the runtimes' local APIs.
+  // One collector streams a JSON snapshot every pollInterval seconds. It never starts
+  // a runtime; it only reads /proc, sysfs and the runtimes' local APIs. Its stdin
+  // takes "interval <s>" and "refresh" lines (nothing else is written to it).
   Process {
     id: collector
-    command: ["python3", root.scriptDir + "/llm-monitor.py"]
+    command: ["python3", root.scriptDir + "/llm-monitor.py", "--interval", String(root.refreshSetting)]
     running: true
+    stdinEnabled: true
+    onStarted: root.sendInterval()
     stdout: SplitParser {
       onRead: function(line) {
         try {

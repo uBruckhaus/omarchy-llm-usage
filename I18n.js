@@ -167,7 +167,10 @@ var STRINGS = {
       "freeGpuTip": "Stop llama-server, Ollama and vLLM services, unload LM Studio models",
       "stateSleeping": "sleeping",
       "stateLoading": "loading",
-      "stateUnloaded": "unloaded"
+      "stateUnloaded": "unloaded",
+      "refreshInterval": "Refresh interval",
+      "refreshEvery": "Every {0} s",
+      "refreshIntervalHint": "How often the bar asks the running runtimes for new figures. While this panel is open it updates every 2 s. Model lists are asked at most once a minute, and right away when a model loads or unloads; a runtime that does not answer is asked less and less often."
   },
   de: {
       "settings": "Einstellungen",
@@ -259,7 +262,10 @@ var STRINGS = {
       "freeGpuTip": "llama-server-, Ollama- und vLLM-Dienste stoppen, LM-Studio-Modelle entladen",
       "stateSleeping": "schläft",
       "stateLoading": "lädt",
-      "stateUnloaded": "entladen"
+      "stateUnloaded": "entladen",
+      "refreshInterval": "Aktualisierung",
+      "refreshEvery": "Alle {0} s",
+      "refreshIntervalHint": "Wie oft die Leiste die laufenden Laufzeiten nach neuen Werten fragt. Solange dieses Panel offen ist, aktualisiert es alle 2 s. Modelllisten werden höchstens einmal pro Minute abgefragt und sofort, wenn ein Modell geladen oder entladen wird; eine Laufzeit, die nicht antwortet, wird immer seltener gefragt."
   },
   fr: {
       "settings": "Réglages",
@@ -351,7 +357,10 @@ var STRINGS = {
       "freeGpuTip": "Arrêter les services llama-server, Ollama et vLLM, décharger les modèles LM Studio",
       "stateSleeping": "en veille",
       "stateLoading": "chargement",
-      "stateUnloaded": "déchargé"
+      "stateUnloaded": "déchargé",
+      "refreshInterval": "Intervalle d'actualisation",
+      "refreshEvery": "Toutes les {0} s",
+      "refreshIntervalHint": "Fréquence à laquelle la barre demande de nouveaux chiffres aux moteurs en marche. Tant que ce panneau est ouvert, il se met à jour toutes les 2 s. Les listes de modèles sont demandées au plus une fois par minute, et aussitôt qu'un modèle est chargé ou déchargé ; un moteur qui ne répond pas est interrogé de moins en moins souvent."
   },
   es: {
       "settings": "Ajustes",
@@ -443,7 +452,10 @@ var STRINGS = {
       "freeGpuTip": "Detener los servicios llama-server, Ollama y vLLM, descargar los modelos de LM Studio",
       "stateSleeping": "en reposo",
       "stateLoading": "cargando",
-      "stateUnloaded": "descargado"
+      "stateUnloaded": "descargado",
+      "refreshInterval": "Intervalo de actualización",
+      "refreshEvery": "Cada {0} s",
+      "refreshIntervalHint": "Con qué frecuencia la barra pide datos nuevos a los motores en marcha. Mientras este panel está abierto se actualiza cada 2 s. Las listas de modelos se piden como mucho una vez por minuto, y en cuanto un modelo se carga o se descarga; a un motor que no responde se le pregunta cada vez con menos frecuencia."
   },
   it: {
       "settings": "Impostazioni",
@@ -535,7 +547,10 @@ var STRINGS = {
       "freeGpuTip": "Ferma i servizi llama-server, Ollama e vLLM, scarica i modelli di LM Studio",
       "stateSleeping": "in pausa",
       "stateLoading": "caricamento",
-      "stateUnloaded": "scaricato"
+      "stateUnloaded": "scaricato",
+      "refreshInterval": "Intervallo di aggiornamento",
+      "refreshEvery": "Ogni {0} s",
+      "refreshIntervalHint": "Ogni quanto la barra chiede nuovi dati ai motori in esecuzione. Mentre questo pannello è aperto si aggiorna ogni 2 s. Gli elenchi dei modelli vengono chiesti al massimo una volta al minuto, e subito quando un modello viene caricato o scaricato; un motore che non risponde viene interrogato sempre meno spesso."
   },
   pt: {
       "settings": "Configurações",
@@ -627,7 +642,10 @@ var STRINGS = {
       "freeGpuTip": "Parar os serviços llama-server, Ollama e vLLM, descarregar os modelos do LM Studio",
       "stateSleeping": "em repouso",
       "stateLoading": "carregando",
-      "stateUnloaded": "descarregado"
+      "stateUnloaded": "descarregado",
+      "refreshInterval": "Intervalo de atualização",
+      "refreshEvery": "A cada {0} s",
+      "refreshIntervalHint": "Com que frequência a barra pede novos dados aos runtimes em execução. Enquanto este painel está aberto, atualiza a cada 2 s. As listas de modelos são pedidas no máximo uma vez por minuto, e logo que um modelo é carregado ou descarregado; um runtime que não responde é consultado cada vez menos."
   },
   nl: {
       "settings": "Instellingen",
@@ -719,7 +737,10 @@ var STRINGS = {
       "freeGpuTip": "llama-server-, Ollama- en vLLM-diensten stoppen, LM Studio-modellen ontladen",
       "stateSleeping": "slaapt",
       "stateLoading": "laadt",
-      "stateUnloaded": "ontladen"
+      "stateUnloaded": "ontladen",
+      "refreshInterval": "Verversinterval",
+      "refreshEvery": "Elke {0} s",
+      "refreshIntervalHint": "Hoe vaak de balk de draaiende runtimes om nieuwe cijfers vraagt. Zolang dit paneel open is, ververst het elke 2 s. Modellijsten worden hoogstens één keer per minuut opgevraagd, en meteen wanneer een model wordt geladen of ontladen; een runtime die niet antwoordt, wordt steeds minder vaak gevraagd."
   },
   pl: {
       "settings": "Ustawienia",
@@ -812,7 +833,10 @@ var STRINGS = {
       "freeGpuTip": "Zatrzymaj usługi llama-server, Ollama i vLLM, wyładuj modele LM Studio",
       "stateSleeping": "uśpiony",
       "stateLoading": "ładuje",
-      "stateUnloaded": "wyładowany"
+      "stateUnloaded": "wyładowany",
+      "refreshInterval": "Częstotliwość odświeżania",
+      "refreshEvery": "Co {0} s",
+      "refreshIntervalHint": "Jak często pasek pyta działające środowiska o nowe dane. Gdy ten panel jest otwarty, odświeża się co 2 s. Listy modeli są pobierane najwyżej raz na minutę oraz od razu, gdy model zostanie załadowany lub wyładowany; środowisko, które nie odpowiada, jest pytane coraz rzadziej."
   }
 }
 

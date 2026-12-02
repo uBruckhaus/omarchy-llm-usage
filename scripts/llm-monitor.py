@@ -33,7 +33,25 @@ import sys
 import time
 import urllib.parse
 
-INTERVAL = float(os.environ.get("LLM_USAGE_INTERVAL", "2"))
+MIN_INTERVAL, MAX_INTERVAL = 1.0, 300.0
+DEFAULT_INTERVAL = 5.0
+
+
+def parse_interval(text, default=DEFAULT_INTERVAL):
+    """Seconds between snapshots from a setting or a command, kept in 1..300 s;
+    `default` for anything that is not a finite number."""
+    try:
+        value = float(str(text).strip()[:16])
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(MAX_INTERVAL, max(MIN_INTERVAL, value))
+
+
+# Seconds between snapshots. The bar passes the user's "Refresh interval" with
+# --interval and a shorter one on stdin while its panel is open (see main()).
+INTERVAL = parse_interval(os.environ.get("LLM_USAGE_INTERVAL", DEFAULT_INTERVAL))
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 CPUS = os.cpu_count() or 1
@@ -85,11 +103,45 @@ class _DeadlineSocket:
         return io.BufferedReader(self.reader)
 
 
+# A runtime whose process runs but whose port does not answer (still starting,
+# HTTP server switched off, hung) is not asked every snapshot: after a failed
+# connection the port waits 2, 4, 8 … snapshot intervals, at most BACKOFF_MAX
+# seconds. A successful connection, a change of the runtime's processes or the
+# panel opening (refresh) clears it.
+BACKOFF_MAX = 300.0
+_down = {}  # port -> (failed connections in a row, monotonic time of the next try)
+
+
+def port_waiting(port, now=None):
+    entry = _down.get(port)
+    return entry is not None and (time.monotonic() if now is None else now) < entry[1]
+
+
+def port_failed(port, now=None):
+    now = time.monotonic() if now is None else now
+    failures = min(_down.get(port, (0, 0.0))[0] + 1, 16)
+    _down[port] = (failures, now + min(BACKOFF_MAX, INTERVAL * 2 ** failures))
+
+
+def port_answered(port):
+    _down.pop(port, None)
+
+
 def http_get(port, path, timeout=0.6):
-    """Body of a local GET, or None when it fails, exceeds HTTP_LIMIT or HTTP_DEADLINE."""
-    deadline = time.monotonic() + HTTP_DEADLINE
+    """Body of a local GET, or None when it fails, exceeds HTTP_LIMIT or HTTP_DEADLINE
+    (or the port is backing off after failed connections, see port_failed)."""
+    start = time.monotonic()
+    if port_waiting(port, start):
+        return None
+    deadline = start + HTTP_DEADLINE
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    except OSError:
+        port_failed(port, start)
+        return None
+    port_answered(port)
+    try:
+        with sock:
             sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                          "Accept: application/json, text/plain\r\nConnection: close\r\n\r\n".encode())
             response = http.client.HTTPResponse(_DeadlineSocket(sock, deadline, timeout), method="GET")
@@ -155,9 +207,70 @@ def quantity(value):
 
 
 def port_open(port):
+    """Whether something listens on a local port (a TCP connect, no request);
+    False without trying while the port is backing off."""
+    now = time.monotonic()
+    if port_waiting(port, now):
+        return False
     with socket.socket() as probe:
         probe.settimeout(0.2)
-        return probe.connect_ex(("127.0.0.1", port)) == 0
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            port_answered(port)
+            return True
+    port_failed(port, now)
+    return False
+
+
+# Model lists change only when a model is loaded or unloaded, so they are asked at
+# most every LIST_EVERY seconds, and right away when the runtime's processes
+# change (a server or runner started or ended) or its VRAM moves by
+# LIST_VRAM_STEP (a model loaded, unloaded or went to sleep), and when the panel
+# opens. LM Studio and Ollama log every request; asking them every snapshot
+# filled their logs (issue #1). A list that could not be read is asked again
+# after 2, 4, 8 … intervals, at most BACKOFF_MAX seconds.
+LIST_EVERY = 60.0
+LIST_VRAM_STEP = 512 * 2**20
+_lists = {}  # (runtime, port, path) -> {"value", "next", "pids", "vram", "failures"}
+_refresh = {"due": False, "last": None}  # the panel asked for fresh figures (main())
+
+
+def list_json(runtime, port, path, pids, vram, probe=False, now=None):
+    """A runtime's model list from the cache or, when it is due, from `path`.
+
+    `pids` (sorted tuple) and `vram` (bytes) describe the runtime's processes at
+    this snapshot; `probe` checks the port with a plain connect first (LM Studio's
+    daemon may run without its HTTP server)."""
+    now = time.monotonic() if now is None else now
+    key = (runtime, port, path)
+    entry = _lists.get(key)
+    if (entry is not None and entry["pids"] == pids and abs(vram - entry["vram"]) < LIST_VRAM_STEP
+            and now < entry["next"]):
+        return entry["value"]
+    value = http_json(port, path) if not probe or port_open(port) else None
+    if value is not None:
+        failures, delay = 0, LIST_EVERY
+    else:
+        failures = min((entry["failures"] if entry is not None and entry["pids"] == pids else 0) + 1, 16)
+        delay = min(BACKOFF_MAX, INTERVAL * 2 ** failures)
+    _lists[key] = {"value": value, "next": now + delay, "pids": pids, "vram": vram, "failures": failures}
+    return value
+
+
+def forget_lists(running, ports):
+    """Drop cached lists of runtimes that stopped, and backoff state of ports no
+    runtime uses any more, so neither grows."""
+    for key in [key for key in _lists if key[0] not in running or key[1] != ports.get(key[0])]:
+        del _lists[key]
+    for port in [port for port in _down if port not in ports.values()]:
+        del _down[port]
+
+
+def take_refresh():
+    """Forget every cached list and backoff once when the panel asked for it."""
+    if _refresh["due"]:
+        _refresh["due"] = False
+        _lists.clear()
+        _down.clear()
 
 
 # --- GPU and system -----------------------------------------------------------
@@ -348,6 +461,7 @@ def proc_vram(pid):
 
 _last_ticks = {}
 _last_time = None
+_seen_pids = {}  # runtime -> sorted pids at the last snapshot (a change re-asks its port)
 
 
 def model_from_cmdline(cmdline):
@@ -782,10 +896,10 @@ def tool_clients(processes):
     return found
 
 
-def llamacpp_models(processes):
+def llamacpp_models(processes, fetch_models=None):
     tools = [(pid, cmdline) for pid, comm, cmdline in processes if comm in LLAMACPP_TOOLS]
     processes = [process for process in processes if process[1] not in LLAMACPP_TOOLS]
-    models = [] if not processes else llamacpp_server_models(processes)
+    models = [] if not processes else llamacpp_server_models(processes, fetch_models)
     for _, cmdline in tools:
         name = model_from_cmdline(cmdline)
         if name and all(model["name"] != name for model in models):
@@ -881,13 +995,14 @@ def model_of_argv(argv):
     return clean(name) if name else ""
 
 
-def llamacpp_server_models(processes):
+def llamacpp_server_models(processes, fetch_models=None):
     models = []
     # A router runs without a model of its own and answers /models itself; a
     # single-model server would count /models as a request and never sleep, so
     # it is not asked (its model comes from its command line below).
     router = not processes or any(not model_of_argv(server_argv(pid)) for pid, _, _ in processes)
-    data = http_json(PORTS["llamacpp"], "/models") if router else None
+    # fetch_models: the cached list from the snapshot (list_json); direct otherwise.
+    data = ((fetch_models or (lambda: http_json(PORTS["llamacpp"], "/models")))()) if router else None
     stop = time.monotonic() + FOLLOW_UP_BUDGET
     rows = [row for row in listed(data, "data") if isinstance(row.get("status"), dict)
             and row["status"].get("value") in ("loaded", "loading", "sleeping")]
@@ -945,16 +1060,19 @@ def server_for(processes, args):
     return None
 
 
-def ollama_models():
-    data = http_json(PORTS["ollama"], "/api/ps")
+def ollama_models(fetch=None):
+    data = fetch() if fetch else http_json(PORTS["ollama"], "/api/ps")
     return [{"name": clean(str(row.get("name") or "").removesuffix(":latest")), "state": "loaded",
              "context": quantity(row.get("context_length")), "vram": quantity(row.get("size_vram"))}
             for row in listed(data, "models")[:MAX_MODELS]]
 
 
-def lmstudio_models(processes):
+def lmstudio_models(processes, fetch=None):
     models = []
-    data = http_json(PORTS["lmstudio"], "/api/v1/models") if port_open(PORTS["lmstudio"]) else None
+    if fetch:
+        data = fetch()
+    else:
+        data = http_json(PORTS["lmstudio"], "/api/v1/models") if port_open(PORTS["lmstudio"]) else None
     loaded = [(row, instance) for row in listed(data, "models") for instance in listed(row, "loaded_instances")]
     for row, instance in loaded[:MAX_MODELS]:
         config = instance.get("config") if isinstance(instance.get("config"), dict) else {}
@@ -1027,7 +1145,7 @@ def prometheus(port, path="/metrics", prefix="vllm:"):
     return samples
 
 
-def vllm_models(processes):
+def vllm_models(processes, fetch_models=None):
     """Model, KV-cache fill and activity of a vLLM server.
 
     vLLM keeps one KV-cache pool for all requests (num_gpu_blocks x block_size
@@ -1035,7 +1153,7 @@ def vllm_models(processes):
     before v0.10) is how full that pool is, which is what "Context buffer" shows.
     """
     port = PORTS["vllm"]
-    data = http_json(port, "/v1/models")
+    data = fetch_models() if fetch_models else http_json(port, "/v1/models")
     metrics = prometheus(port)
     # One pool per engine (data parallel): match usage and size by the engine label.
     pools = {}
@@ -1077,19 +1195,20 @@ INSTALL_HINTS = {
     "lmstudio": {"commands": ("lms", "lm-studio"), "paths": ("~/.lmstudio",)},
     "vllm": {"commands": ("vllm",), "units": ("vllm.service",), "module": "vllm"},
 }
-_installed = {"tick": 0, "found": {}}
+_installed = {"next": None, "found": {}}
 
 
-def installed_runtimes(every=30):
-    """Which runtimes exist on this machine, refreshed every `every` snapshots (about a minute).
+def installed_runtimes(every=60.0):
+    """Which runtimes exist on this machine, refreshed every `every` seconds.
 
     Lets the panel say "not installed" instead of "stopped". A runtime counts as
     installed when its command is on PATH, a systemd unit for it exists, its data
     folder exists, or (vLLM) the Python package is importable.
     """
-    _installed["tick"] += 1
-    if _installed["tick"] % every != 1:
+    now = time.monotonic()
+    if _installed["next"] is not None and now < _installed["next"]:
         return _installed["found"]
+    _installed["next"] = now + every
     found = {}
     for runtime, hints in INSTALL_HINTS.items():
         hit = any(shutil.which(command) for command in hints.get("commands", ()))
@@ -1106,14 +1225,15 @@ def installed_runtimes(every=30):
     return found
 
 
-_other_cache = {"tick": 0, "apps": []}
+_other_cache = {"next": None, "apps": []}
 
 
-def other_gpu_apps(llm_pids, every=5):
-    """Non-LLM programs holding VRAM (desktop, browser, ...), refreshed every `every` snapshots."""
-    _other_cache["tick"] += 1
-    if _other_cache["tick"] % every != 1:
+def other_gpu_apps(llm_pids, every=10.0):
+    """Non-LLM programs holding VRAM (desktop, browser, ...), refreshed every `every` seconds."""
+    now = time.monotonic()
+    if _other_cache["next"] is not None and now < _other_cache["next"]:
         return _other_cache["apps"]
+    _other_cache["next"] = now + every
     usage = {}
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit() or entry.name in llm_pids or not trusted(entry.name):
@@ -1137,6 +1257,7 @@ def snapshot():
     now = time.monotonic()
     elapsed = (now - _last_time) if _last_time else None
     _last_time = now
+    take_refresh()
     groups = process_table()
     if groups.get("vllm"):
         PORTS["vllm"] = vllm_port(groups["vllm"])
@@ -1162,17 +1283,25 @@ def snapshot():
             requested += wanted
         if elapsed:
             cpu = round(100.0 * ticks / TICKS / elapsed / CPUS, 1)
+        pids = tuple(sorted(pid for pid, _, _ in processes))
+        if processes and pids != _seen_pids.get(runtime):
+            port_answered(PORTS[runtime])  # (re)started: ask the port right away
+        _seen_pids[runtime] = pids
+        port = PORTS[runtime]
+
+        def cached(path, probe=False, runtime=runtime, port=port, pids=pids, vram=vram):
+            return lambda: list_json(runtime, port, path, pids, vram, probe)
         try:
             if not processes:
                 models = []
             elif runtime == "llamacpp":
-                models = llamacpp_models(processes)
+                models = llamacpp_models(processes, cached("/models"))
             elif runtime == "ollama":
-                models = ollama_models()
+                models = ollama_models(cached("/api/ps"))
             elif runtime == "vllm":
-                models = vllm_models(processes)
+                models = vllm_models(processes, cached("/v1/models"))
             else:
-                models = lmstudio_models(processes)
+                models = lmstudio_models(processes, cached("/api/v1/models", probe=True))
         except Exception:  # a reply of an unexpected shape: no model details this time
             models = []
         runtimes.append({"id": runtime, "name": NAMES[runtime], "running": bool(processes),
@@ -1185,6 +1314,7 @@ def snapshot():
     for pid in list(_last_ticks):
         if pid not in seen:
             del _last_ticks[pid]
+    forget_lists({runtime["id"] for runtime in runtimes if runtime["running"]}, PORTS)
     gpu = gpu_stats()
     other_apps = other_gpu_apps(seen)
     # "sleeping" (llama.cpp router idle-unload) keeps the model listed but frees the GPU.
@@ -1232,15 +1362,117 @@ def encode(data):
         return json.dumps({"error": f"snapshot not written: {type(exc).__name__}"})
 
 
-def main():
-    once = "--once" in sys.argv
+# The bar steers the collector through stdin, one short line each:
+#   "interval <seconds>"  the time between snapshots (1..300 s; the panel's
+#                         Refresh interval, or 2 s while the panel is open)
+#   "refresh"             fresh figures now: cached model lists and port backoff
+#                         are dropped and a snapshot follows at once (at most
+#                         every REFRESH_GAP seconds; the panel sends it on opening)
+# Anything else is ignored. Lines are short; a longer one is dropped unread.
+COMMAND_LIMIT = 64
+REFRESH_GAP = 5.0
+
+
+class Commands:
+    """Lines from stdin, read without blocking the snapshots; at end of input
+    (no stdin, the bar closed it) the collector just keeps its interval."""
+
+    def __init__(self, fd):
+        self.fd, self.pending, self.skipping = fd, b"", False
+
+    def lines(self):
+        """Complete lines read now; None once the input has ended."""
+        chunk, ended = b"", False
+        for _ in range(16):  # what is waiting now, at most 16 KiB per look
+            try:
+                part = os.read(self.fd, 1024)
+            except BlockingIOError:
+                break
+            except OSError:
+                part = b""
+            if not part:
+                ended = True
+                break
+            chunk += part
+        if ended and not chunk:
+            self.fd = None
+            return None
+        *complete, rest = (self.pending + chunk).split(b"\n")
+        found = []
+        for item in complete:
+            if self.skipping:  # the end of a line that was too long
+                self.skipping = False
+                continue
+            if len(item) <= COMMAND_LIMIT:
+                found.append(item.decode("ascii", "replace").strip())
+        if len(rest) > COMMAND_LIMIT:
+            rest, self.skipping = b"", True
+        self.pending = rest
+        return found
+
+
+def apply_command(line, now=None):
+    """Act on one command line; True when a snapshot should follow at once."""
+    global INTERVAL
+    now = time.monotonic() if now is None else now
+    words = line.split()
+    if len(words) == 2 and words[0] == "interval":
+        INTERVAL = parse_interval(words[1], INTERVAL)
+        return False
+    if words == ["refresh"]:
+        last = _refresh["last"]
+        if last is not None and now - last < REFRESH_GAP:
+            return False
+        _refresh.update(due=True, last=now)
+        return True
+    return False
+
+
+def wait_until_next(commands, last):
+    """Sleep until `last` + INTERVAL, earlier when a command asks for a snapshot;
+    a new interval counts from `last`, so a shorter one may end the wait at once."""
+    while True:
+        remaining = last + INTERVAL - time.monotonic()
+        if remaining <= 0:
+            return
+        if commands is None or commands.fd is None:
+            time.sleep(remaining)
+            continue
+        try:
+            ready, _, _ = select.select([commands.fd], [], [], remaining)
+        except (OSError, ValueError):
+            commands.fd = None
+            continue
+        if not ready:
+            continue
+        lines = commands.lines()
+        for line in lines or ():
+            if apply_command(line):
+                return
+
+
+def main(argv=None):
+    global INTERVAL
+    argv = sys.argv[1:] if argv is None else argv
+    once = "--once" in argv
+    if "--interval" in argv[:-1]:
+        INTERVAL = parse_interval(argv[argv.index("--interval") + 1], INTERVAL)
     install_exit_handlers()
+    commands = None
+    if not once:
+        try:
+            fd = sys.stdin.fileno()
+            os.set_blocking(fd, False)
+            commands = Commands(fd)
+        except (AttributeError, OSError, ValueError):  # no usable stdin: fixed interval
+            commands = None
     try:
         snapshot()  # prime CPU counters
     except Exception:  # the next snapshots report the problem
         pass
     time.sleep(0.5 if once else min(INTERVAL, 1))
     while True:
+        last = time.monotonic()
         try:
             print(encode(snapshot()), flush=True)
         except BrokenPipeError:
@@ -1249,7 +1481,7 @@ def main():
             print(encode({"error": str(exc)[:200]}), flush=True)
         if once:
             return 0
-        time.sleep(INTERVAL)
+        wait_until_next(commands, last)
 
 
 if __name__ == "__main__":
