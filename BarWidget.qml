@@ -108,11 +108,17 @@ Ui.BarWidget {
     var value = Number(seconds)
     saveSetting("refreshInterval", refreshChoices.indexOf(value) >= 0 ? value : refreshDefault, refreshDefault)
   }
+  // Written only once the collector has started (ready); the interval goes first, so
+  // an opened panel's "refresh" is followed by 2 s snapshots, whatever order QML
+  // notifies the two changes in (the collector also applies every line it reads).
   function sendInterval() {
-    if (collector.running) collector.write("interval " + root.pollInterval + "\n")
+    if (collector.running && collector.ready) collector.write("interval " + root.pollInterval + "\n")
   }
   onPollIntervalChanged: sendInterval()
-  onOpenedChanged: if (root.opened && collector.running) collector.write("refresh\n")
+  onOpenedChanged: if (root.opened && collector.running && collector.ready) {
+    sendInterval()
+    collector.write("refresh\n")
+  }
 
   readonly property string barText: {
     if (!active) return "󰘚"
@@ -146,7 +152,8 @@ Ui.BarWidget {
     command: ["python3", root.scriptDir + "/llm-monitor.py", "--interval", String(root.refreshSetting)]
     running: true
     stdinEnabled: true
-    onStarted: root.sendInterval()
+    property bool ready: false
+    onStarted: { ready = true; root.sendInterval() }
     stdout: SplitParser {
       onRead: function(line) {
         try {
@@ -155,7 +162,7 @@ Ui.BarWidget {
         } catch (e) { /* partial line during shutdown */ }
       }
     }
-    onExited: restart.start()
+    onExited: { ready = false; restart.start() }
   }
   Timer { id: restart; interval: 5000; onTriggered: collector.running = true }
 

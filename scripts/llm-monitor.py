@@ -234,25 +234,46 @@ _lists = {}  # (runtime, port, path) -> {"value", "next", "pids", "vram", "failu
 _refresh = {"due": False, "last": None}  # the panel asked for fresh figures (main())
 
 
+def _still_loading(value):
+    """A llama.cpp router list with a model still loading: asked again next snapshot,
+    since "loaded" may not move the processes or the VRAM any further."""
+    rows = value.get("data") if isinstance(value, dict) else None
+    return isinstance(rows, list) and any(
+        isinstance(row, dict) and isinstance(row.get("status"), dict) and row["status"].get("value") == "loading"
+        for row in rows[:MAX_MODELS])
+
+
 def list_json(runtime, port, path, pids, vram, probe=False, now=None):
     """A runtime's model list from the cache or, when it is due, from `path`.
 
     `pids` (sorted tuple) and `vram` (bytes) describe the runtime's processes at
     this snapshot; `probe` checks the port with a plain connect first (LM Studio's
-    daemon may run without its HTTP server)."""
-    now = time.monotonic() if now is None else now
+    daemon may run without its HTTP server). A change of processes or VRAM asks at
+    once, also past a port's backoff; a list that is merely due waits for it."""
+    clock = time.monotonic() if now is None else now
     key = (runtime, port, path)
     entry = _lists.get(key)
-    if (entry is not None and entry["pids"] == pids and abs(vram - entry["vram"]) < LIST_VRAM_STEP
-            and now < entry["next"]):
+    changed = entry is None or entry["pids"] != pids or abs(vram - entry["vram"]) >= LIST_VRAM_STEP
+    if not changed and clock < entry["next"]:
+        return entry["value"]
+    if changed:
+        port_answered(port)  # a server that just started or loaded a model: try it now
+    elif port_waiting(port, clock):
+        # Due, but the port is backing off: keep the list and wait for the port,
+        # without counting a failure that was never tried.
+        entry["next"] = max(entry["next"], _down[port][1])
         return entry["value"]
     value = http_json(port, path) if not probe or port_open(port) else None
+    after = time.monotonic() if now is None else now
     if value is not None:
-        failures, delay = 0, LIST_EVERY
+        failures, delay = 0, (INTERVAL if _still_loading(value) else LIST_EVERY)
     else:
         failures = min((entry["failures"] if entry is not None and entry["pids"] == pids else 0) + 1, 16)
         delay = min(BACKOFF_MAX, INTERVAL * 2 ** failures)
-    _lists[key] = {"value": value, "next": now + delay, "pids": pids, "vram": vram, "failures": failures}
+    next_try = after + delay
+    if value is None and port in _down:
+        next_try = max(next_try, _down[port][1])
+    _lists[key] = {"value": value, "next": next_try, "pids": pids, "vram": vram, "failures": failures}
     return value
 
 
@@ -1014,8 +1035,11 @@ def llamacpp_server_models(processes, fetch_models=None):
         model = {"name": clean(row.get("id")), "state": state, "context": ctx}
         if state == "loaded" and time.monotonic() < stop:
             # The slots report the context as allocated (llama.cpp rounds -c up).
+            raw_id = row.get("id")
+            # The id goes into the /slots query: only a plain, short string (or none).
+            usable = raw_id is None or (isinstance(raw_id, str) and len(raw_id) <= 256)
             slots = quiet_slots(model["name"], pid,
-                                lambda: llamacpp_slots(row.get("id"), unified))
+                                lambda: llamacpp_slots(raw_id, unified)) if usable else {}
             model.update(slots, context=slots.get("context") or ctx,
                          context_memory=context_memory(pid) if pid else None)
         models.append(model)
@@ -1089,8 +1113,8 @@ def lmstudio_models(processes, fetch=None):
 def vllm_port(processes):
     """The API port from the `vllm serve` command line (default 8000)."""
     for _, _, cmdline in processes:
-        match = re.search(r"--port[=\s]+(\d+)", cmdline)
-        if match:
+        match = re.search(r"--port[=\s]+(\d{1,5})(?!\d)", cmdline)
+        if match and 1 <= int(match.group(1)) <= 65535:
             return int(match.group(1))
     return 8000
 
@@ -1382,6 +1406,8 @@ class Commands:
 
     def lines(self):
         """Complete lines read now; None once the input has ended."""
+        if self.fd is None:
+            return None
         chunk, ended = b"", False
         for _ in range(16):  # what is waiting now, at most 16 KiB per look
             try:
@@ -1408,6 +1434,8 @@ class Commands:
         if len(rest) > COMMAND_LIMIT:
             rest, self.skipping = b"", True
         self.pending = rest
+        if ended:
+            self.fd = None
         return found
 
 
@@ -1445,10 +1473,11 @@ def wait_until_next(commands, last):
             continue
         if not ready:
             continue
-        lines = commands.lines()
-        for line in lines or ():
-            if apply_command(line):
-                return
+        refresh = False
+        for line in commands.lines() or ():  # every line counts, also after a refresh
+            refresh = apply_command(line) or refresh
+        if refresh:
+            return
 
 
 def main(argv=None):

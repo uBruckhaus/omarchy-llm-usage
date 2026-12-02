@@ -254,5 +254,86 @@ class SnapshotTest(Base):
                 patch.stop()
 
 
+class ReviewRoundOneTest(Base):
+    """agy round 1: every stdin line counts, list and port backoff agree, loading lists."""
+
+    def ask(self, now, pids=(10,), vram=4 * GIB):
+        return mon.list_json("lmstudio", 1234, "/api/v1/models", pids, vram, probe=True, now=now)
+
+    def test_refresh_and_interval_in_one_read_both_apply(self):
+        read, write = os.pipe()
+        try:
+            os.set_blocking(read, False)
+            mon.INTERVAL = 60.0
+            os.write(write, b"refresh\ninterval 2\n")
+            mon.wait_until_next(mon.Commands(read), time.monotonic())
+            self.assertEqual(mon.INTERVAL, 2.0)
+            self.assertTrue(mon._refresh["due"])
+        finally:
+            os.close(read)
+            os.close(write)
+
+    def test_a_vram_change_asks_past_the_port_backoff(self):
+        mon._down[1234] = (5, 10_000.0)          # the port is backing off
+        self.ask(1000.0)                          # first look: asked anyway (new entry)
+        self.assertEqual(len(self.requests), 1)
+        mon._down[1234] = (5, 10_000.0)
+        self.ask(1002.0, vram=9 * GIB)            # a model loaded: asked at once
+        self.assertEqual(len(self.requests), 2)
+
+    def test_a_due_list_waits_for_the_port_without_counting_a_failure(self):
+        self.ask(1000.0)
+        mon._down[1234] = (3, 1000.0 + mon.LIST_EVERY + 40)
+        self.assertIsNotNone(self.ask(1000.0 + mon.LIST_EVERY + 1))   # due, port waiting: cached
+        entry = mon._lists[("lmstudio", 1234, "/api/v1/models")]
+        self.assertEqual(entry["failures"], 0)
+        self.assertGreaterEqual(entry["next"], 1000.0 + mon.LIST_EVERY + 40)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_a_loading_model_is_asked_again_next_snapshot(self):
+        mon.http_json = lambda port, path: (self.requests.append(path) or
+                                            {"data": [{"id": "m", "status": {"value": "loading"}}]})
+        mon.list_json("llamacpp", 8080, "/models", (1,), 0, now=1000.0)
+        mon.list_json("llamacpp", 8080, "/models", (1,), 0, now=1000.0 + mon.INTERVAL)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_vllm_port_out_of_range_falls_back(self):
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port 99999")]), 8000)
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port 0")]), 8000)
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port " + "9" * 50)]), 8000)
+        self.assertEqual(mon.vllm_port([(1, "vllm", "vllm serve m --port=8123")]), 8123)
+
+    def test_commands_after_the_end_stay_ended(self):
+        read, write = os.pipe()
+        os.write(write, b"interval 3\n")
+        os.close(write)
+        try:
+            os.set_blocking(read, False)
+            commands = mon.Commands(read)
+            self.assertEqual(commands.lines(), ["interval 3"])
+            self.assertIsNone(commands.fd)            # data and end in one look
+            self.assertIsNone(commands.lines())
+        finally:
+            os.close(read)
+
+    def test_a_router_row_with_a_strange_id_is_shown_without_slots(self):
+        asked = []
+        saved = (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written, mon.context_memory)
+        try:
+            mon.http_json = lambda _port, path: (asked.append(path) or
+                                                 ({"data": [{"id": {"x": 1}, "status": {"value": "loaded", "args": []}},
+                                                            {"id": "y" * 5000, "status": {"value": "loaded", "args": []}}]}
+                                                  if path.startswith("/models") else []))
+            mon.server_for = lambda _p, _a: None
+            mon.cpu_ticks = lambda _pid: None
+            mon.written = lambda _pid: None
+            mon.context_memory = lambda _pid: None
+            models = mon.llamacpp_server_models([(1, "llama-server", "llama-server")])
+            self.assertEqual(len(models), 2)
+            self.assertEqual([p for p in asked if not p.startswith("/models")], [])
+        finally:
+            (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written, mon.context_memory) = saved
+
+
 if __name__ == "__main__":
     unittest.main()
