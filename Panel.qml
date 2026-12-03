@@ -42,10 +42,6 @@ Panel {
     value = Number(value || 0)
     return value >= 1000 ? (value / 1000).toFixed(value >= 10000 ? 0 : 1) + "k" : String(value)
   }
-  function mib(bytes) {
-    bytes = Number(bytes || 0)
-    return bytes >= 1073741824 ? root.gib(bytes) + " GiB" : Math.round(bytes / 1048576) + " MiB"
-  }
   function runtimeState(runtime) {
     if (!runtime.running) return runtime.installed === false ? t("notInstalled") : t("stopped")
     var resident = runtime.models.filter(function(model) { return model.state !== "sleeping" }).length
@@ -642,16 +638,14 @@ Panel {
                   note: root.t("shownInBar")
                 }
                 // The two buffers that fill while you work: the context (whole conversation)
-                // and the reply being generated. Memory is the KV cache those tokens occupy.
+                // and the reply being generated.
                 LegendRow {
                   readonly property var p: root.stats.primary || ({})
                   readonly property real filled: p.context ? (p.context_used || 0) / p.context : 0
                   visible: !!p.context && p.context_used !== null && p.context_used !== undefined
                   swatch: root.levelColor(filled)
                   name: root.t("contextBuffer")
-                  amount: p.context_memory
-                    ? root.t("approxOf", [root.mib(p.context_memory * filled), root.mib(p.context_memory)])
-                    : Math.round(filled * 100) + "%"
+                  amount: Math.round(filled * 100) + "%"
                   note: root.t("tokensPct", [root.tokens(p.context_used), root.tokens(p.context), Math.round(filled * 100)])
                   fraction: filled
                 }
@@ -661,9 +655,7 @@ Panel {
                   visible: !!p.output_limit
                   swatch: root.levelColor(filled)
                   name: root.t("outputBuffer")
-                  amount: p.context_memory && p.context
-                    ? "≈ " + root.mib(p.context_memory * (p.output_used || 0) / p.context)
-                    : Math.round(filled * 100) + "%"
+                  amount: Math.round(filled * 100) + "%"
                   note: root.t(p.generating ? "outGenerating" : "outLastReply",
                     [root.tokens(p.output_used), root.tokens(p.output_limit), Math.round(filled * 100)])
                   fraction: filled
@@ -793,7 +785,7 @@ Panel {
                         font.family: root.font
                         font.pixelSize: Style.font.caption
                       }
-                      // Tokens in the context window, and the VRAM llama.cpp reserved for it (KV cache).
+                      // Tokens in the context window.
                       Item {
                         visible: modelBlock.hasUsage
                         x: Style.space(16)
@@ -804,7 +796,6 @@ Panel {
                           textFormat: Text.PlainText
                           id: contextLabel
                           text: root.t("context")
-                            + (modelBlock.modelData.context_memory ? "  ·  " + root.t("vramN", [root.mib(modelBlock.modelData.context_memory)]) : "")
                           color: root.dim
                           font.family: root.font
                           font.pixelSize: Style.font.caption

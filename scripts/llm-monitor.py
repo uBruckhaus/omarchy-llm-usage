@@ -26,9 +26,7 @@ import os
 import re
 import select
 import shutil
-import signal
 import socket
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -561,15 +559,6 @@ def clients_by_port():
 
 # --- Runtime model details -------------------------------------------------------
 
-# Flags that decide how much memory the context (KV cache, recurrent state) takes.
-CONTEXT_FLAGS = {
-    "-m": "-m", "--model": "-m", "-c": "-c", "--ctx-size": "-c",
-    "-ctk": "-ctk", "--cache-type-k": "-ctk", "-ctv": "-ctv", "--cache-type-v": "-ctv",
-    "-fa": "-fa", "--flash-attn": "-fa", "-np": "-np", "--parallel": "-np",
-    "-ub": "-ub", "--ubatch-size": "-ub", "-b": "-b", "--batch-size": "-b",
-}
-CONTEXT_SWITCHES = {"-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified", "--swa-full"}
-_context_memory = {}
 MAX_TRACKED = 16   # entries per cache below: models come and go, the oldest are dropped
 
 
@@ -580,124 +569,6 @@ def remember(cache, key, value):
     while len(cache) > MAX_TRACKED:
         cache.pop(next(iter(cache)))
     return value
-
-
-def context_memory(pid):
-    """Bytes llama.cpp allocates for the context of the llama-server `pid`.
-
-    Binary and arguments come from /proc of that trusted process, never from
-    the HTTP API: any local account can answer on the port, so its replies
-    must not choose what runs here or which model file gets parsed.
-
-    llama-fit-params (next to the llama-server binary) projects the memory
-    breakdown without loading weights; `-dev none` keeps it off the GPU. The
-    KV cache is allocated in full at load, so this is what the context holds
-    in VRAM. Cached per argument set: it runs once per model load.
-    """
-    try:
-        binary = os.readlink(f"/proc/{pid}/exe")
-    except OSError:
-        return None
-    args = [arg for arg in read(f"/proc/{pid}/cmdline").split("\0") if arg]
-    if not args or not trusted(pid):
-        return None
-    wanted, index = [], 1
-    while index < len(args):
-        flag = args[index]
-        if flag in CONTEXT_FLAGS and index + 1 < len(args):
-            wanted += [CONTEXT_FLAGS[flag], args[index + 1]]
-            index += 2
-            continue
-        if flag in CONTEXT_SWITCHES:
-            wanted.append(flag)
-        index += 1
-    if "-m" not in wanted:
-        return None
-    key = (binary, *wanted)
-    if key not in _context_memory:
-        tool = os.path.join(os.path.dirname(binary), "llama-fit-params")
-        total = None
-        output = run_helper([tool, *wanted, "-dev", "none", "-lv", "4"], timeout=30)
-        # "|   - Host   |   7444 =  4935 +  1877 +  631   |": model + context + compute
-        rows = re.findall(r"\|\s+- .*?\|\s+\d+\s*=\s*\d+\s*\+\s*(\d+)\s*\+\s*\d+", output or "")
-        if rows:
-            total = min(MAX_QUANTITY, sum(int(row) for row in rows[:64]) * 2**20)
-        remember(_context_memory, key, total)
-    return _context_memory[key]
-
-
-# Run by setpriv after it has set the parent-death signal: a collector that died
-# before that leaves the helper with another parent, so it ends instead of running.
-PARENT_GUARD = '[ "$PPID" = "$1" ] || exit 1; shift; exec "$@"'
-
-
-def helper_argv(argv, parent=None):
-    """`argv` so that the helper ends with the collector, or None without setpriv.
-
-    util-linux setpriv sets PR_SET_PDEATHSIG (SIGKILL) and execs; the fixed
-    shell guard then checks that the collector is still its parent. No Python
-    code runs between fork and exec. Without setpriv nothing would end the
-    helper when the collector is killed with SIGKILL, so it does not run.
-    """
-    setpriv = shutil.which("setpriv")
-    if not setpriv:
-        return None
-    parent = os.getpid() if parent is None else parent
-    return [setpriv, "--pdeathsig", "KILL", "--", "/bin/sh", "-c", PARENT_GUARD, "sh", str(parent), *argv]
-
-
-HELPER_OUTPUT_LIMIT = 2**20  # llama-fit-params prints a few KiB
-
-
-def run_helper(argv, timeout, limit=HELPER_OUTPUT_LIMIT):
-    """stdout and stderr of a helper program as one text, or None when it cannot
-    start (or setpriv is missing), runs longer than `timeout` seconds or prints more than `limit` bytes.
-
-    The helper is bound to the collector's lifetime (helper_argv) and is killed
-    and reaped whenever this returns or raises (SystemExit on SIGTERM included).
-    """
-    argv = helper_argv(argv)
-    if argv is None:
-        return None
-    try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    deadline = time.monotonic() + timeout
-    output = bytearray()
-    try:
-        fd = process.stdout.fileno()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            if not select.select([fd], [], [], remaining)[0]:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            output += chunk
-            if len(output) > limit:
-                return None
-        process.wait(max(0.0, deadline - time.monotonic()))
-        return output.decode("utf-8", "replace")
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        process.stdout.close()
-
-
-def install_exit_handlers():
-    """SIGTERM / SIGHUP end the collector through SystemExit, so run_helper
-    kills and reaps a helper it is waiting on instead of leaving it behind."""
-    def stop(signum, _frame):
-        raise SystemExit(128 + signum)
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, stop)
 
 
 _last_output = {}
@@ -1048,8 +919,7 @@ def llamacpp_server_models(processes, fetch_models=None):
             usable = raw_id is None or (isinstance(raw_id, str) and len(raw_id) <= 256)
             slots = quiet_slots(model["name"], pid,
                                 lambda: llamacpp_slots(raw_id, unified)) if usable else {}
-            model.update(slots, context=slots.get("context") or ctx,
-                         context_memory=context_memory(pid) if pid else None)
+            model.update(slots, context=slots.get("context") or ctx)
         models.append(model)
     forget_models("llamacpp", {model["name"] for model in models} | ({""} if not models else set()))
     if not models:
@@ -1060,8 +930,7 @@ def llamacpp_server_models(processes, fetch_models=None):
                 ctx, unified = server_settings(argv[1:], proc_env(pid))
                 slots = quiet_slots(name, pid, lambda: llamacpp_slots(unified=unified))
                 models.append({"name": name, "state": "loaded", **slots,
-                               "context": slots.get("context") or ctx,
-                               "context_memory": context_memory(pid)})
+                               "context": slots.get("context") or ctx})
     # Only what is loaded now is remembered (model ids come from the port).
     for key in [k for k in _quiet if k not in {model["name"] for model in models}]:
         del _quiet[key]
@@ -1281,7 +1150,7 @@ def other_gpu_apps(llm_pids, every=10.0):
 
 def primary(runtime):
     model = next((model for model in runtime["models"] if model["state"] != "sleeping"), {})
-    keys = ("context", "context_used", "context_memory", "output_used", "output_limit", "generating", "speed")
+    keys = ("context", "context_used", "output_used", "output_limit", "generating", "speed")
     return {"runtime": runtime["name"], "model": model.get("name", ""), **{key: model.get(key) for key in keys}}
 
 
@@ -1498,7 +1367,6 @@ def main(argv=None):
     once = "--once" in argv
     if "--interval" in argv[:-1]:
         INTERVAL = parse_interval(argv[argv.index("--interval") + 1], INTERVAL)
-    install_exit_handlers()
     commands = None
     if not once:
         try:

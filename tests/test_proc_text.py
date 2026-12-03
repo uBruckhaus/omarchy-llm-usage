@@ -40,8 +40,7 @@ class ProcText(unittest.TestCase):
             return {"ok": True}
         out = io.StringIO()
         with mock.patch.object(mon, "snapshot", snapshot), mock.patch.object(mon.time, "sleep", lambda _s: None), \
-                mock.patch.object(sys, "argv", ["llm-monitor.py", "--once"]), mock.patch.object(sys, "stdout", out), \
-                mock.patch.object(mon, "install_exit_handlers", lambda: None):
+                mock.patch.object(sys, "argv", ["llm-monitor.py", "--once"]), mock.patch.object(sys, "stdout", out):
             self.assertEqual(mon.main(), 0)
         self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), {"ok": True})
 

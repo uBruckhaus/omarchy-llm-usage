@@ -133,8 +133,7 @@ Ui.BarWidget {
     if (!active || !stats.primary) return t("noLlm") + "\n" + vram
     var primary = stats.primary
     var context = primary.context && primary.context_used !== null && primary.context_used !== undefined
-      ? t("tipContext", [primary.context_used, primary.context, Math.round(100 * primary.context_used / primary.context)])
-        + (primary.context_memory ? ", " + t("tipContextVram", [(primary.context_memory / 1048576).toFixed(0)]) : "") + "\n"
+      ? t("tipContext", [primary.context_used, primary.context, Math.round(100 * primary.context_used / primary.context)]) + "\n"
       : ""
     var speed = primary.speed && (primary.speed.now || primary.speed.avg)
       ? t("tipSpeed", [(primary.speed.now ? t("tokNow", [primary.speed.now.toFixed(1)]) : t("idle"))

@@ -17,7 +17,6 @@ class BoundedStateTest(unittest.TestCase):
     def setUp(self):
         mon._speed.clear()
         mon._last_output.clear()
-        mon._context_memory.clear()
 
     def test_changing_huge_ids_do_not_grow_state(self):
         counter = itertools.count()
@@ -41,11 +40,12 @@ class BoundedStateTest(unittest.TestCase):
         self.assertTrue(all(len(key) <= 120 for key in mon._last_output))
 
     def test_caches_capped(self):
+        cache = {}
         for n in range(1000):
             mon.speed_state(("vllm", n))
-            mon.remember(mon._context_memory, ("bin", str(n)), n)
+            mon.remember(cache, ("bin", str(n)), n)
         self.assertEqual(len(mon._speed), mon.MAX_TRACKED)
-        self.assertEqual(len(mon._context_memory), mon.MAX_TRACKED)
+        self.assertEqual(len(cache), mon.MAX_TRACKED)
         self.assertIn(("vllm", 999), mon._speed)          # the newest stay
 
     def test_listed_model_keeps_its_state(self):

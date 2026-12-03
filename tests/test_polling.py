@@ -222,7 +222,6 @@ class IntervalAndCommandsTest(Base):
     def test_interval_argument(self):
         with mock.patch.object(mon, "snapshot", lambda: {"ok": True}), \
                 mock.patch.object(mon.time, "sleep", lambda _s: None), \
-                mock.patch.object(mon, "install_exit_handlers", lambda: None), \
                 mock.patch("builtins.print"):
             self.assertEqual(mon.main(["--interval", "30", "--once"]), 0)
         self.assertEqual(mon.INTERVAL, 30.0)
@@ -318,7 +317,7 @@ class ReviewRoundOneTest(Base):
 
     def test_a_router_row_with_a_strange_id_is_shown_without_slots(self):
         asked = []
-        saved = (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written, mon.context_memory)
+        saved = (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written)
         try:
             mon.http_json = lambda _port, path: (asked.append(path) or
                                                  ({"data": [{"id": {"x": 1}, "status": {"value": "loaded", "args": []}},
@@ -327,12 +326,11 @@ class ReviewRoundOneTest(Base):
             mon.server_for = lambda _p, _a: None
             mon.cpu_ticks = lambda _pid: None
             mon.written = lambda _pid: None
-            mon.context_memory = lambda _pid: None
             models = mon.llamacpp_server_models([(1, "llama-server", "llama-server")])
             self.assertEqual(len(models), 2)
             self.assertEqual([p for p in asked if not p.startswith("/models")], [])
         finally:
-            (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written, mon.context_memory) = saved
+            (mon.http_json, mon.server_for, mon.cpu_ticks, mon.written) = saved
 
 
 class ReviewRoundTwoTest(Base):

@@ -22,7 +22,6 @@ def serve(models=None, slots=None):
             return models
         return slots
     mon.http_json = http_json
-    mon.context_memory = lambda pid: None
 
 
 class ServerSettings(unittest.TestCase):

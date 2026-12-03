@@ -18,7 +18,7 @@ class IdleModelTest(unittest.TestCase):
         self.requests = []
         self.ticks = [1000]
         self.written = [0]
-        self.saved = (mon.http_json, mon.prometheus, mon.server_for, mon.cpu_ticks, mon.context_memory, mon.written, mon.read)
+        self.saved = (mon.http_json, mon.prometheus, mon.server_for, mon.cpu_ticks, mon.written, mon.read)
         mon._quiet.clear()
         mon._ticks.clear()
         mon._looked.clear()
@@ -35,11 +35,10 @@ class IdleModelTest(unittest.TestCase):
         mon.prometheus = lambda *_a, **_k: {}
         mon.server_for = lambda _processes, _args: 4242
         mon.cpu_ticks = lambda _pid: self.ticks[0]
-        mon.context_memory = lambda _pid: None
         mon.written = lambda _pid: self.written[0]
 
     def tearDown(self):
-        (mon.http_json, mon.prometheus, mon.server_for, mon.cpu_ticks, mon.context_memory, mon.written, mon.read) = self.saved
+        (mon.http_json, mon.prometheus, mon.server_for, mon.cpu_ticks, mon.written, mon.read) = self.saved
 
     def look(self):
         """One snapshot; the model's own requests it made."""
