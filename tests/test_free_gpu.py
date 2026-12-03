@@ -99,6 +99,19 @@ class FreeGpu(unittest.TestCase):
         self.assertEqual(title, "GPU memory not fully freed")
         self.assertIn("Could not stop: llama-server", body)
 
+    def test_lm_studio_is_looked_for_among_own_processes_only(self):
+        """pgrep is limited to the user's own processes, so another account's
+        process with a matching command line never triggers `lms unload --all`."""
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_DIR/pgrep.args"\n'
+                         '[ "$1" = "-u" ] && [ "$2" = "$(id -u)" ] || exit 1\nexit 0\n')
+        code, title, body, _ = self.run_script()
+        with open(os.path.join(self.dir, "pgrep.args")) as handle:
+            self.assertEqual(handle.read().splitlines()[:2], ["-u", str(os.getuid())])
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "lms.log")))   # own LM Studio: asked
+        self.assertIn("Could not stop: LM Studio", body)
+
+
 
 if __name__ == "__main__":
     unittest.main()

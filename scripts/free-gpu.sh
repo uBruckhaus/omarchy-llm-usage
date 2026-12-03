@@ -25,7 +25,7 @@ for unit in llama-server ollama vllm; do
   fi
 done
 lms_bin="$(command -v lms || echo "$HOME/.lmstudio/bin/lms")"
-if [[ -x "$lms_bin" ]] && pgrep -f "lm-studio --run-as-service|\.lmstudio/extensions" >/dev/null; then
+if [[ -x "$lms_bin" ]] && pgrep -u "$(id -u)" -f "lm-studio --run-as-service|\.lmstudio/extensions" >/dev/null; then
   if timeout 60 "$lms_bin" unload --all >/dev/null 2>&1; then freed+=("LM Studio models"); else failed+=("LM Studio"); fi
 fi
 list() { local IFS=,; echo "$*" | sed 's/,/, /g'; }
