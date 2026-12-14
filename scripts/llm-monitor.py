@@ -392,17 +392,21 @@ def _normalize_pci_slot(raw):
     text = raw.decode("ascii", "ignore").strip().lower()
     if re.fullmatch(r"0000[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]+", text):
         text = text[4:]
-    return clean(text, 32)
+    return "".join(ch for ch in text if ch.isprintable() and ch not in "<>&")[:32]
 
 
 class _NvmlGpu:
     """In-process NVML reader (libnvidia-ml.so.1) for NVIDIA GPUs."""
 
-    def __init__(self, lib, handle, funcs):
+    def __init__(self, lib, handle, funcs, slot=""):
         self._lib = lib
         self._handle = handle
         self._funcs = funcs
+        self._slot = slot
         self._closed = False
+
+    def _suspended(self):
+        return bool(self._slot) and read(f"/sys/bus/pci/devices/{self._slot}/power/runtime_status").strip() == "suspended"
 
     def close(self):
         if self._closed:
@@ -414,7 +418,7 @@ class _NvmlGpu:
             pass
 
     def stats(self):
-        if self._closed:
+        if self._closed or self._suspended():
             return None
         mem = _NvmlMemory()
         try:
@@ -451,15 +455,17 @@ class _NvmlGpu:
                     power = round(mw.value / 1000.0, 2)
             except Exception:
                 pass
-        slot = ""
-        pci_fn = self._funcs["pci"]
-        if pci_fn is not None:
-            pci = _NvmlPciInfo()
-            try:
-                if pci_fn(self._handle, ctypes.byref(pci)) == NVML_SUCCESS:
-                    slot = _normalize_pci_slot(pci.busId or pci.busIdLegacy)
-            except Exception:
-                pass
+        slot = self._slot
+        if not slot:
+            pci_fn = self._funcs["pci"]
+            if pci_fn is not None:
+                pci = _NvmlPciInfo()
+                try:
+                    if pci_fn(self._handle, ctypes.byref(pci)) == NVML_SUCCESS:
+                        slot = _normalize_pci_slot(pci.busId or pci.busIdLegacy)
+                        self._slot = slot
+                except Exception:
+                    pass
         return {
             "vram_used": vram_used,
             "vram_total": vram_total,
@@ -470,17 +476,19 @@ class _NvmlGpu:
         }
 
     def _query_processes(self, fn):
-        if fn is None or self._closed:
+        if fn is None or self._closed or self._suspended():
             return None
         count = ctypes.c_uint32(0)
         try:
             ret = fn(self._handle, ctypes.byref(count), None)
         except Exception:
             return None
-        if ret == NVML_SUCCESS or count.value == 0:
+        if ret == NVML_SUCCESS:
             return []
         if ret != NVML_ERROR_INSUFFICIENT_SIZE:
             return None
+        if count.value == 0:
+            return []
         for _ in range(3):
             cap = min(int(count.value), NVML_MAX_PROCESSES)
             if cap <= 0:
@@ -583,7 +591,16 @@ def _open_nvml(loader=None):
         except Exception:
             pass
         return None
-    return best[0], _NvmlGpu(lib, best[1], funcs)
+    slot = ""
+    pci_fn = funcs["pci"]
+    if pci_fn is not None:
+        pci = _NvmlPciInfo()
+        try:
+            if pci_fn(best[1], ctypes.byref(pci)) == NVML_SUCCESS:
+                slot = _normalize_pci_slot(pci.busId or pci.busIdLegacy)
+        except Exception:
+            pass
+    return best[0], _NvmlGpu(lib, best[1], funcs, slot=slot)
 
 
 def _amd_gpu():

@@ -286,5 +286,45 @@ class NvmlProcessAndSnapshotTest(unittest.TestCase):
             gpu.close()
 
 
+    def test_permission_error_returns_none_not_empty_dict(self):
+        class DeniedLib(FakeNvmlLib):
+            def nvmlDeviceGetComputeRunningProcesses_v3(self, handle, count_ptr, buf):
+                return 4  # NVML_ERROR_NO_PERMISSION (leaves count_ptr at 0)
+
+            def nvmlDeviceGetGraphicsRunningProcesses_v3(self, handle, count_ptr, buf):
+                return 4
+
+        fake = DeniedLib([{"total": 24 * 2**30, "used": 10 * 2**30}])
+        _, gpu = mon._open_nvml(loader=lambda _name: fake)
+        try:
+            self.assertIsNotNone(gpu.stats())
+            self.assertIsNone(gpu.process_vram())
+        finally:
+            gpu.close()
+
+    def test_suspended_gpu_skips_nvml_polling(self):
+        calls = []
+
+        class CountingLib(FakeNvmlLib):
+            def nvmlDeviceGetMemoryInfo(self, handle, mem_ptr):
+                calls.append("mem")
+                return super().nvmlDeviceGetMemoryInfo(handle, mem_ptr)
+
+            def nvmlDeviceGetComputeRunningProcesses_v3(self, handle, count_ptr, buf):
+                calls.append("procs")
+                return super().nvmlDeviceGetComputeRunningProcesses_v3(handle, count_ptr, buf)
+
+        fake = CountingLib([{"total": 24 * 2**30, "used": 0, "bus_id": b"00000000:01:00.0"}])
+        _, gpu = mon._open_nvml(loader=lambda _name: fake)
+        calls.clear()
+        try:
+            with mock.patch.object(mon, "read", return_value="suspended\n"):
+                self.assertIsNone(gpu.stats())
+                self.assertIsNone(gpu.process_vram())
+            self.assertEqual(calls, [])
+        finally:
+            gpu.close()
+
+
 if __name__ == "__main__":
     unittest.main()
