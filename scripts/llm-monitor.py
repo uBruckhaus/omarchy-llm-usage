@@ -12,10 +12,13 @@ name: LM Studio's engine is also called `llama-server`.
 - vLLM              `vllm serve` / vllm.entrypoints and its VLLM::* engine processes
 
 Per-process GPU memory comes from DRM fdinfo (drm-memory-vram), deduplicated by
-drm-client-id, so the monitor shows which runtime actually holds VRAM.
+drm-client-id, on AMD GPUs, or from NVML (libnvidia-ml.so.1, loaded in-process
+via ctypes) on NVIDIA GPUs, so the monitor shows which runtime actually holds VRAM.
 Model details come from the runtimes' local HTTP APIs, which are only queried
 while the runtime is running (no API call ever starts a service).
 """
+import atexit
+import ctypes
 import glob
 import http.client
 import importlib.util
@@ -329,25 +332,294 @@ def take_refresh():
 
 # --- GPU and system -----------------------------------------------------------
 
-def discrete_gpu():
-    """The card with the largest VRAM (skips the iGPU carve-out)."""
+NVML_SUCCESS = 0
+NVML_ERROR_INSUFFICIENT_SIZE = 7
+NVML_TEMPERATURE_GPU = 0
+NVML_VALUE_NOT_AVAILABLE = (1 << 64) - 1
+NVML_MAX_DEVICES = 32
+NVML_MAX_PROCESSES = 2048
+NVML_MAX_VRAM = 1 << 50  # 1 PiB sanity cap against driver sentinels
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_uint64),
+        ("free", ctypes.c_uint64),
+        ("used", ctypes.c_uint64),
+    ]
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [
+        ("gpu", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+    ]
+
+
+class _NvmlPciInfo(ctypes.Structure):
+    _fields_ = [
+        ("busIdLegacy", ctypes.c_char * 16),
+        ("domain", ctypes.c_uint32),
+        ("bus", ctypes.c_uint32),
+        ("device", ctypes.c_uint32),
+        ("pciDeviceId", ctypes.c_uint32),
+        ("pciSubSystemId", ctypes.c_uint32),
+        ("busId", ctypes.c_char * 32),
+    ]
+
+
+class _NvmlProcessInfo(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint32),
+        ("usedGpuMemory", ctypes.c_uint64),
+        ("gpuInstanceId", ctypes.c_uint32),
+        ("computeInstanceId", ctypes.c_uint32),
+    ]
+
+
+def _nvml_fn(lib, names, argtypes, restype=ctypes.c_uint):
+    for name in names:
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            if hasattr(fn, "argtypes"):
+                fn.argtypes = argtypes
+                fn.restype = restype
+            return fn
+    return None
+
+
+def _normalize_pci_slot(raw):
+    text = raw.decode("ascii", "ignore").strip().lower()
+    if re.fullmatch(r"0000[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]+", text):
+        text = text[4:]
+    return clean(text, 32)
+
+
+class _NvmlGpu:
+    """In-process NVML reader (libnvidia-ml.so.1) for NVIDIA GPUs."""
+
+    def __init__(self, lib, handle, funcs):
+        self._lib = lib
+        self._handle = handle
+        self._funcs = funcs
+        self._closed = False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._funcs["shutdown"]()
+        except Exception:
+            pass
+
+    def stats(self):
+        if self._closed:
+            return None
+        mem = _NvmlMemory()
+        try:
+            if self._funcs["memory"](self._handle, ctypes.byref(mem)) != NVML_SUCCESS:
+                return None
+        except Exception:
+            return None
+        vram_total = int(mem.total) if 0 < mem.total <= NVML_MAX_VRAM else 0
+        vram_used = int(mem.used) if mem.used < NVML_VALUE_NOT_AVAILABLE and mem.used <= NVML_MAX_VRAM else 0
+        if vram_total:
+            vram_used = min(vram_used, vram_total)
+        busy = temp = power = None
+        util_fn = self._funcs["utilization"]
+        if util_fn is not None:
+            util = _NvmlUtilization()
+            try:
+                if util_fn(self._handle, ctypes.byref(util)) == NVML_SUCCESS and util.gpu <= 100:
+                    busy = float(util.gpu)
+            except Exception:
+                pass
+        temp_fn = self._funcs["temperature"]
+        if temp_fn is not None:
+            value = ctypes.c_uint32(0)
+            try:
+                if temp_fn(self._handle, NVML_TEMPERATURE_GPU, ctypes.byref(value)) == NVML_SUCCESS and value.value < 250:
+                    temp = float(value.value)
+            except Exception:
+                pass
+        power_fn = self._funcs["power"]
+        if power_fn is not None:
+            mw = ctypes.c_uint32(0)
+            try:
+                if power_fn(self._handle, ctypes.byref(mw)) == NVML_SUCCESS and mw.value < 10_000_000:
+                    power = round(mw.value / 1000.0, 2)
+            except Exception:
+                pass
+        slot = ""
+        pci_fn = self._funcs["pci"]
+        if pci_fn is not None:
+            pci = _NvmlPciInfo()
+            try:
+                if pci_fn(self._handle, ctypes.byref(pci)) == NVML_SUCCESS:
+                    slot = _normalize_pci_slot(pci.busId or pci.busIdLegacy)
+            except Exception:
+                pass
+        return {
+            "vram_used": vram_used,
+            "vram_total": vram_total,
+            "busy": busy,
+            "temp": temp,
+            "power": power,
+            "slot": slot,
+        }
+
+    def _query_processes(self, fn):
+        if fn is None or self._closed:
+            return None
+        count = ctypes.c_uint32(0)
+        try:
+            ret = fn(self._handle, ctypes.byref(count), None)
+        except Exception:
+            return None
+        if ret == NVML_SUCCESS or count.value == 0:
+            return []
+        if ret != NVML_ERROR_INSUFFICIENT_SIZE:
+            return None
+        for _ in range(3):
+            cap = min(int(count.value), NVML_MAX_PROCESSES)
+            if cap <= 0:
+                return []
+            buf = (_NvmlProcessInfo * cap)()
+            actual = ctypes.c_uint32(cap)
+            try:
+                ret = fn(self._handle, ctypes.byref(actual), buf)
+            except Exception:
+                return None
+            if ret == NVML_SUCCESS:
+                n = min(int(actual.value), cap)
+                return [(str(buf[i].pid), int(buf[i].usedGpuMemory)) for i in range(n) if buf[i].pid > 0]
+            if ret == NVML_ERROR_INSUFFICIENT_SIZE and cap < NVML_MAX_PROCESSES:
+                count = ctypes.c_uint32(min(max(int(actual.value), cap) + 16, NVML_MAX_PROCESSES))
+                continue
+            return None
+        return None
+
+    def process_vram(self):
+        """Per-PID VRAM bytes across compute and graphics contexts (deduplicated per PID)."""
+        usage = {}
+        ok = False
+        for key in ("compute_procs", "graphics_procs"):
+            rows = self._query_processes(self._funcs[key])
+            if rows is None:
+                continue
+            ok = True
+            for pid, mem in rows:
+                if mem >= NVML_VALUE_NOT_AVAILABLE or mem > NVML_MAX_VRAM:
+                    mem = 0
+                if mem > usage.get(pid, 0):
+                    usage[pid] = mem
+                else:
+                    usage.setdefault(pid, 0)
+        return usage if ok else None
+
+
+def _open_nvml(loader=None):
+    """Return (vram_total, _NvmlGpu) for the largest NVIDIA GPU, or None."""
+    try:
+        lib = (loader or ctypes.CDLL)("libnvidia-ml.so.1")
+    except OSError:
+        return None
+    init = _nvml_fn(lib, ("nvmlInit_v2", "nvmlInit"), [])
+    shutdown = _nvml_fn(lib, ("nvmlShutdown",), [])
+    get_count = _nvml_fn(lib, ("nvmlDeviceGetCount_v2", "nvmlDeviceGetCount"), [ctypes.POINTER(ctypes.c_uint32)])
+    get_handle = _nvml_fn(lib, ("nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex"),
+                          [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)])
+    get_memory = _nvml_fn(lib, ("nvmlDeviceGetMemoryInfo",), [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)])
+    if not all((init, shutdown, get_count, get_handle, get_memory)):
+        return None
+    try:
+        if init() != NVML_SUCCESS:
+            return None
+    except Exception:
+        return None
+    funcs = {
+        "shutdown": shutdown,
+        "memory": get_memory,
+        "utilization": _nvml_fn(lib, ("nvmlDeviceGetUtilizationRates",),
+                                [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]),
+        "temperature": _nvml_fn(lib, ("nvmlDeviceGetTemperature",),
+                                [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]),
+        "power": _nvml_fn(lib, ("nvmlDeviceGetPowerUsage",), [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
+        "pci": _nvml_fn(lib, ("nvmlDeviceGetPciInfo_v3",), [ctypes.c_void_p, ctypes.POINTER(_NvmlPciInfo)]),
+        "compute_procs": _nvml_fn(lib, ("nvmlDeviceGetComputeRunningProcesses_v3",),
+                                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_NvmlProcessInfo)]),
+        "graphics_procs": _nvml_fn(lib, ("nvmlDeviceGetGraphicsRunningProcesses_v3",),
+                                   [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_NvmlProcessInfo)]),
+    }
+    count = ctypes.c_uint32(0)
+    try:
+        if get_count(ctypes.byref(count)) != NVML_SUCCESS or count.value == 0:
+            shutdown()
+            return None
+    except Exception:
+        try:
+            shutdown()
+        except Exception:
+            pass
+        return None
+    best = None
+    for idx in range(min(int(count.value), NVML_MAX_DEVICES)):
+        handle = ctypes.c_void_p()
+        mem = _NvmlMemory()
+        try:
+            if get_handle(idx, ctypes.byref(handle)) != NVML_SUCCESS:
+                continue
+            if get_memory(handle, ctypes.byref(mem)) != NVML_SUCCESS:
+                continue
+        except Exception:
+            continue
+        size = int(mem.total) if 0 < mem.total <= NVML_MAX_VRAM else 0
+        if size > 0 and (not best or size > best[0]):
+            best = (size, handle)
+    if not best:
+        try:
+            shutdown()
+        except Exception:
+            pass
+        return None
+    return best[0], _NvmlGpu(lib, best[1], funcs)
+
+
+def _amd_gpu():
+    """Return (vram_total, sysfs_dir) for the AMD card with the largest VRAM, or None."""
     best = None
     for total in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
         try:
             size = int(read(total, "0"))
         except ValueError:
             continue
-        if not best or size > best[0]:
+        if size > 0 and (not best or size > best[0]):
             best = (size, os.path.dirname(total))
-    return best[1] if best else None
+    return best
 
 
-GPU_DIR = discrete_gpu()
+def select_gpu(amd_probe=_amd_gpu, nvml_probe=_open_nvml):
+    """Pick the GPU with the largest VRAM across AMD sysfs and NVIDIA NVML."""
+    amd = amd_probe()
+    nvml = nvml_probe()
+    if nvml and (not amd or nvml[0] > amd[0]):
+        return None, nvml[1]
+    if nvml:
+        nvml[1].close()
+    return (amd[1] if amd else None), None
+
+
+GPU_DIR, NVML_GPU = select_gpu()
+if NVML_GPU is not None:
+    atexit.register(NVML_GPU.close)
 GPU_SLOT = (re.search(r"PCI_SLOT_NAME=(\S+)", read(f"{GPU_DIR}/uevent")) or [None, ""])[1] if GPU_DIR else ""
 HWMON = (glob.glob(f"{GPU_DIR}/hwmon/hwmon*") or [None])[0] if GPU_DIR else None
 
 
 def gpu_stats():
+    if NVML_GPU is not None:
+        return NVML_GPU.stats()
     if not GPU_DIR:
         return None
     def number(path, scale=1.0):
@@ -1180,20 +1452,27 @@ def installed_runtimes(every=60.0):
 _other_cache = {"next": None, "apps": []}
 
 
-def other_gpu_apps(llm_pids, every=10.0):
+def other_gpu_apps(llm_pids, every=10.0, nvml_procs=None):
     """Non-LLM programs holding VRAM (desktop, browser, ...), refreshed every `every` seconds."""
     now = time.monotonic()
     if _other_cache["next"] is not None and now < _other_cache["next"]:
         return _other_cache["apps"]
     _other_cache["next"] = now + every
     usage = {}
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit() or entry.name in llm_pids or not trusted(entry.name):
-            continue
-        resident, _ = proc_vram(entry.name)
-        if resident >= 16 * 2**20:
-            name = clean(read(f"/proc/{entry.name}/comm"), 40) or entry.name
+    if nvml_procs is not None:
+        for pid, resident in nvml_procs.items():
+            if pid in llm_pids or resident < 16 * 2**20 or not trusted(pid):
+                continue
+            name = clean(read(f"/proc/{pid}/comm"), 40) or pid
             usage[name] = usage.get(name, 0) + resident
+    else:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit() or entry.name in llm_pids or not trusted(entry.name):
+                continue
+            resident, _ = proc_vram(entry.name)
+            if resident >= 16 * 2**20:
+                name = clean(read(f"/proc/{entry.name}/comm"), 40) or entry.name
+                usage[name] = usage.get(name, 0) + resident
     _other_cache["apps"] = [{"name": name, "vram": vram} for name, vram in sorted(usage.items(), key=lambda item: -item[1])[:5]]
     return _other_cache["apps"]
 
@@ -1219,6 +1498,7 @@ def snapshot():
             clients["llamacpp"].append(label)
     runtimes, seen = [], set()
     installed = installed_runtimes()
+    nvml_procs = NVML_GPU.process_vram() if NVML_GPU is not None else None
     for runtime in RUNTIMES:
         processes = groups.get(runtime, [])
         ticks = cpu = 0.0
@@ -1230,7 +1510,10 @@ def snapshot():
                 ticks += max(0, current - _last_ticks[pid])
             _last_ticks[pid] = current
             pss += proc_pss(pid)
-            resident, wanted = proc_vram(pid)
+            if NVML_GPU is not None:
+                resident = wanted = (nvml_procs or {}).get(pid, 0)
+            else:
+                resident, wanted = proc_vram(pid)
             vram += resident
             requested += wanted
         if elapsed:
@@ -1268,7 +1551,7 @@ def snapshot():
             del _last_ticks[pid]
     forget_lists({runtime["id"] for runtime in runtimes if runtime["running"]}, PORTS)
     gpu = gpu_stats()
-    other_apps = other_gpu_apps(seen)
+    other_apps = other_gpu_apps(seen, nvml_procs=(nvml_procs or {})) if NVML_GPU is not None else other_gpu_apps(seen)
     # "sleeping" (llama.cpp router idle-unload) keeps the model listed but frees the GPU.
     loaded = [runtime for runtime in runtimes
               if any(model["state"] in ("loaded", "loading") for model in runtime["models"]) or runtime["vram"] > 512 * 2**20]
