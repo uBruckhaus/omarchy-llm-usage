@@ -24,7 +24,9 @@ class Base(unittest.TestCase):
         mon._down.clear()
         mon._refresh.update(due=False, last=None)
         self.interval = mon.INTERVAL
+        self.list_every = mon.LIST_EVERY
         mon.INTERVAL = 5.0
+        mon.LIST_EVERY = 60.0
         self.requests = []
         self.saved = (mon.http_json, mon.port_open)
 
@@ -37,6 +39,7 @@ class Base(unittest.TestCase):
     def tearDown(self):
         mon.http_json, mon.port_open = self.saved
         mon.INTERVAL = self.interval
+        mon.LIST_EVERY = self.list_every
         mon._lists.clear()
         mon._down.clear()
 
@@ -399,6 +402,68 @@ class ReviewRoundThreeTest(Base):
         for start in snapshots:
             mon.list_json("ollama", 11434, "/api/ps", (3,), 0, now=start + 0.3)  # 0.3 s into each snapshot
         self.assertEqual(len(self.requests), 5)  # every minute, not every second minute
+
+
+class ApiPollingConfigTest(Base):
+    def test_parse_list_interval_accepts_off_and_clamps_positive_values(self):
+        for off in ("0", "0.0", "off", "OFF", "false", "none", 0):
+            self.assertEqual(mon.parse_list_interval(off), 0.0)
+        self.assertEqual(mon.parse_list_interval("30"), 30.0)
+        self.assertEqual(mon.parse_list_interval("300"), 300.0)
+        self.assertEqual(mon.parse_list_interval("1"), mon.MIN_LIST_INTERVAL)
+        self.assertEqual(mon.parse_list_interval("99999"), mon.MAX_LIST_INTERVAL)
+        for bad in ("-10", "nan", "inf", "-inf", "abc", ""):
+            self.assertEqual(mon.parse_list_interval(bad, default=42.0), 42.0)
+
+    def test_disabled_api_polling_blocks_all_http_and_port_probes(self):
+        mon.http_json, mon.port_open = self.saved
+        mon.LIST_EVERY = 0.0
+        with mock.patch.object(mon.socket, "create_connection", side_effect=AssertionError("must not connect")):
+            with mock.patch.object(mon.socket, "socket", side_effect=AssertionError("must not probe")):
+                self.assertIsNone(mon.http_get(1234, "/api/v1/models"))
+                self.assertFalse(mon.port_open(1234))
+                self.assertIsNone(mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1000.0))
+                # Opening the panel (refresh) still makes zero HTTP requests when disabled.
+                mon.apply_command("refresh", now=1010.0)
+                mon.take_refresh()
+                self.assertIsNone(mon.list_json("lmstudio", 1234, "/api/v1/models", (10, 11), 8 * GIB, probe=True, now=1011.0))
+
+    def test_disabled_api_polling_keeps_lmstudio_cmdline_fallback(self):
+        mon.http_json, mon.port_open = self.saved
+        mon.LIST_EVERY = 0.0
+        procs = [(42, "llama-server", "/home/u/.lmstudio/bin/llama-server -m /models/qwen3-8b.gguf")]
+        with mock.patch.object(mon.socket, "create_connection", side_effect=AssertionError("must not connect")):
+            with mock.patch.object(mon.socket, "socket", side_effect=AssertionError("must not probe")):
+                models = mon.lmstudio_models(procs, lambda: mon.list_json("lmstudio", 1234, "/api/v1/models", (42,), 4 * GIB, probe=True, now=1000.0))
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["name"], "qwen3-8b")
+
+    def test_list_interval_command_updates_ttl_and_toggles_off_and_on(self):
+        self.assertFalse(mon.apply_command("list-interval 300", now=1000.0))
+        self.assertEqual(mon.LIST_EVERY, 300.0)
+        mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1000.0)
+        self.assertEqual(len(self.requests), 1)
+        # Still cached at +180 s under 300 s interval.
+        mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1180.0)
+        self.assertEqual(len(self.requests), 1)
+        # Shortening to 30 s clamps the cached deadline so it refreshes within 30 s.
+        self.assertFalse(mon.apply_command("list-interval 30", now=1180.0))
+        self.assertEqual(mon.LIST_EVERY, 30.0)
+        mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1210.0)
+        self.assertEqual(len(self.requests), 2)
+        # Turning off clears cached lists and port backoff and stops requests.
+        mon._down[1234] = (2, 2000.0)
+        self.assertFalse(mon.apply_command("list-interval 0", now=1220.0))
+        self.assertEqual(mon.LIST_EVERY, 0.0)
+        self.assertEqual(mon._lists, {})
+        self.assertEqual(mon._down, {})
+        self.assertIsNone(mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1225.0))
+        self.assertEqual(len(self.requests), 2)
+        # Re-enabling works immediately on the next snapshot.
+        self.assertFalse(mon.apply_command("list-interval 60", now=1230.0))
+        self.assertEqual(mon.LIST_EVERY, 60.0)
+        self.assertIsNotNone(mon.list_json("lmstudio", 1234, "/api/v1/models", (10,), 4 * GIB, probe=True, now=1235.0))
+        self.assertEqual(len(self.requests), 3)
 
 
 if __name__ == "__main__":

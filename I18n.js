@@ -167,7 +167,11 @@ var STRINGS = {
       "stateUnloaded": "unloaded",
       "refreshInterval": "Refresh interval",
       "refreshEvery": "Every {0} s",
-      "refreshIntervalHint": "How often the bar asks the running runtimes for new figures. While this panel is open it updates every 2 s. Model lists are asked at most once a minute, and right away when a model loads or unloads; a runtime that does not answer is asked less and less often."
+      "refreshIntervalHint": "How often the bar updates GPU, CPU, RAM and runtime figures. While this panel is open it updates every 2 s.",
+      "apiPollInterval": "Runtime API",
+      "apiPollOff": "Off",
+      "apiPollEveryMin": "Every {0} min",
+      "apiPollHint": "How often model lists are asked from local servers (and right away when a model loads or unloads). Choose Off to stop all local HTTP requests; GPU, VRAM, CPU and RAM still update."
   },
   de: {
       "settings": "Einstellungen",
@@ -259,7 +263,11 @@ var STRINGS = {
       "stateUnloaded": "entladen",
       "refreshInterval": "Aktualisierung",
       "refreshEvery": "Alle {0} s",
-      "refreshIntervalHint": "Wie oft die Leiste die laufenden Laufzeiten nach neuen Werten fragt. Solange dieses Panel offen ist, aktualisiert es alle 2 s. Modelllisten werden höchstens einmal pro Minute abgefragt und sofort, wenn ein Modell geladen oder entladen wird; eine Laufzeit, die nicht antwortet, wird immer seltener gefragt."
+      "refreshIntervalHint": "Wie oft die Leiste GPU-, CPU-, RAM- und Laufzeitwerte aktualisiert. Solange dieses Panel offen ist, aktualisiert es alle 2 s.",
+      "apiPollInterval": "Laufzeit-API",
+      "apiPollOff": "Aus",
+      "apiPollEveryMin": "Alle {0} Min.",
+      "apiPollHint": "Wie oft Modelllisten von lokalen Servern abgefragt werden (und sofort, wenn ein Modell geladen oder entladen wird). Mit Aus werden alle lokalen HTTP-Anfragen gestoppt; GPU, VRAM, CPU und RAM aktualisieren weiter."
   },
   fr: {
       "settings": "Réglages",
@@ -351,7 +359,11 @@ var STRINGS = {
       "stateUnloaded": "déchargé",
       "refreshInterval": "Intervalle d'actualisation",
       "refreshEvery": "Toutes les {0} s",
-      "refreshIntervalHint": "Fréquence à laquelle la barre demande de nouveaux chiffres aux moteurs en marche. Tant que ce panneau est ouvert, il se met à jour toutes les 2 s. Les listes de modèles sont demandées au plus une fois par minute, et aussitôt qu'un modèle est chargé ou déchargé ; un moteur qui ne répond pas est interrogé de moins en moins souvent."
+      "refreshIntervalHint": "Fréquence à laquelle la barre met à jour les chiffres GPU, CPU, RAM et moteurs. Tant que ce panneau est ouvert, il se met à jour toutes les 2 s.",
+      "apiPollInterval": "API des moteurs",
+      "apiPollOff": "Désactivé",
+      "apiPollEveryMin": "Toutes les {0} min",
+      "apiPollHint": "Fréquence à laquelle les listes de modèles sont demandées aux serveurs locaux (et aussitôt qu'un modèle est chargé ou déchargé). Choisissez Désactivé pour stopper toute requête HTTP locale ; GPU, VRAM, CPU et RAM continuent de s'actualiser."
   },
   es: {
       "settings": "Ajustes",
@@ -443,7 +455,11 @@ var STRINGS = {
       "stateUnloaded": "descargado",
       "refreshInterval": "Intervalo de actualización",
       "refreshEvery": "Cada {0} s",
-      "refreshIntervalHint": "Con qué frecuencia la barra pide datos nuevos a los motores en marcha. Mientras este panel está abierto se actualiza cada 2 s. Las listas de modelos se piden como mucho una vez por minuto, y en cuanto un modelo se carga o se descarga; a un motor que no responde se le pregunta cada vez con menos frecuencia."
+      "refreshIntervalHint": "Con qué frecuencia la barra actualiza los datos de GPU, CPU, RAM y motores. Mientras este panel está abierto se actualiza cada 2 s.",
+      "apiPollInterval": "API de motores",
+      "apiPollOff": "Desactivado",
+      "apiPollEveryMin": "Cada {0} min",
+      "apiPollHint": "Con qué frecuencia se piden las listas de modelos a los servidores locales (y en cuanto un modelo se carga o se descarga). Elige Desactivado para detener todas las peticiones HTTP locales; GPU, VRAM, CPU y RAM siguen actualizándose."
   },
   it: {
       "settings": "Impostazioni",
@@ -535,7 +551,11 @@ var STRINGS = {
       "stateUnloaded": "scaricato",
       "refreshInterval": "Intervallo di aggiornamento",
       "refreshEvery": "Ogni {0} s",
-      "refreshIntervalHint": "Ogni quanto la barra chiede nuovi dati ai motori in esecuzione. Mentre questo pannello è aperto si aggiorna ogni 2 s. Gli elenchi dei modelli vengono chiesti al massimo una volta al minuto, e subito quando un modello viene caricato o scaricato; un motore che non risponde viene interrogato sempre meno spesso."
+      "refreshIntervalHint": "Ogni quanto la barra aggiorna i dati di GPU, CPU, RAM e motori. Mentre questo pannello è aperto si aggiorna ogni 2 s.",
+      "apiPollInterval": "API dei motori",
+      "apiPollOff": "Spento",
+      "apiPollEveryMin": "Ogni {0} min",
+      "apiPollHint": "Ogni quanto vengono chiesti gli elenchi dei modelli ai server locali (e subito quando un modello viene caricato o scaricato). Scegli Spento per fermare tutte le richieste HTTP locali; GPU, VRAM, CPU e RAM continuano ad aggiornarsi."
   },
   pt: {
       "settings": "Configurações",
@@ -627,7 +647,11 @@ var STRINGS = {
       "stateUnloaded": "descarregado",
       "refreshInterval": "Intervalo de atualização",
       "refreshEvery": "A cada {0} s",
-      "refreshIntervalHint": "Com que frequência a barra pede novos dados aos runtimes em execução. Enquanto este painel está aberto, atualiza a cada 2 s. As listas de modelos são pedidas no máximo uma vez por minuto, e logo que um modelo é carregado ou descarregado; um runtime que não responde é consultado cada vez menos."
+      "refreshIntervalHint": "Com que frequência a barra atualiza os dados de GPU, CPU, RAM e runtimes. Enquanto este painel está aberto, atualiza a cada 2 s.",
+      "apiPollInterval": "API dos runtimes",
+      "apiPollOff": "Desativado",
+      "apiPollEveryMin": "A cada {0} min",
+      "apiPollHint": "Com que frequência as listas de modelos são pedidas aos servidores locais (e logo que um modelo é carregado ou descarregado). Escolha Desativado para parar todas as requisições HTTP locais; GPU, VRAM, CPU e RAM continuam atualizando."
   },
   nl: {
       "settings": "Instellingen",
@@ -719,7 +743,11 @@ var STRINGS = {
       "stateUnloaded": "ontladen",
       "refreshInterval": "Verversinterval",
       "refreshEvery": "Elke {0} s",
-      "refreshIntervalHint": "Hoe vaak de balk de draaiende runtimes om nieuwe cijfers vraagt. Zolang dit paneel open is, ververst het elke 2 s. Modellijsten worden hoogstens één keer per minuut opgevraagd, en meteen wanneer een model wordt geladen of ontladen; een runtime die niet antwoordt, wordt steeds minder vaak gevraagd."
+      "refreshIntervalHint": "Hoe vaak de balk GPU-, CPU-, RAM- en runtimecijfers ververst. Zolang dit paneel open is, ververst het elke 2 s.",
+      "apiPollInterval": "Runtime-API",
+      "apiPollOff": "Uit",
+      "apiPollEveryMin": "Elke {0} min",
+      "apiPollHint": "Hoe vaak modellijsten bij lokale servers worden opgevraagd (en meteen wanneer een model wordt geladen of ontladen). Kies Uit om alle lokale HTTP-verzoeken te stoppen; GPU, VRAM, CPU en RAM blijven bijwerken."
   },
   pl: {
       "settings": "Ustawienia",
@@ -812,7 +840,11 @@ var STRINGS = {
       "stateUnloaded": "wyładowany",
       "refreshInterval": "Częstotliwość odświeżania",
       "refreshEvery": "Co {0} s",
-      "refreshIntervalHint": "Jak często pasek pyta działające środowiska o nowe dane. Gdy ten panel jest otwarty, odświeża się co 2 s. Listy modeli są pobierane najwyżej raz na minutę oraz od razu, gdy model zostanie załadowany lub wyładowany; środowisko, które nie odpowiada, jest pytane coraz rzadziej."
+      "refreshIntervalHint": "Jak często pasek odświeża dane GPU, CPU, RAM i środowisk. Gdy ten panel jest otwarty, odświeża się co 2 s.",
+      "apiPollInterval": "API środowisk",
+      "apiPollOff": "Wyłączone",
+      "apiPollEveryMin": "Co {0} min",
+      "apiPollHint": "Jak często listy modeli są pobierane z lokalnych serwerów (oraz od razu po załadowaniu lub wyładowaniu modelu). Wybierz Wyłączone, aby wstrzymać wszystkie lokalne żądania HTTP; GPU, VRAM, CPU i RAM nadal się aktualizują."
   }
 }
 

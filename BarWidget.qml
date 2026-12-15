@@ -115,6 +115,25 @@ Ui.BarWidget {
     if (collector.running && collector.ready) collector.write("interval " + root.pollInterval + "\n")
   }
   onPollIntervalChanged: sendInterval()
+
+  // Runtime HTTP API polling (settings page): seconds between cached model-list
+  // requests (30 s .. 10 min, default 60 s as no key), or 0 ("Off") to disable all
+  // local HTTP requests and port probes to runtimes.
+  readonly property var apiPollChoices: [0, 30, 60, 120, 300, 600]
+  readonly property int apiPollDefault: 60
+  readonly property int apiPollSetting: {
+    var value = Number(root.setting("apiPollInterval", apiPollDefault))
+    return apiPollChoices.indexOf(value) >= 0 ? value : apiPollDefault
+  }
+  function setApiPollInterval(seconds) {
+    var value = Number(seconds)
+    saveSetting("apiPollInterval", apiPollChoices.indexOf(value) >= 0 ? value : apiPollDefault, apiPollDefault)
+  }
+  function sendApiPollInterval() {
+    if (collector.running && collector.ready) collector.write("list-interval " + root.apiPollSetting + "\n")
+  }
+  onApiPollSettingChanged: sendApiPollInterval()
+
   onOpenedChanged: if (root.opened && collector.running && collector.ready) {
     sendInterval()
     collector.write("refresh\n")
@@ -144,15 +163,17 @@ Ui.BarWidget {
   }
 
   // One collector streams a JSON snapshot every pollInterval seconds. It never starts
-  // a runtime; it only reads /proc, sysfs and the runtimes' local APIs. Its stdin
-  // takes "interval <s>" and "refresh" lines (nothing else is written to it).
+  // a runtime; it only reads /proc, sysfs and (unless disabled) the runtimes' local APIs.
+  // Its stdin takes "interval <s>", "list-interval <s>" and "refresh" lines.
   Process {
     id: collector
-    command: ["python3", root.scriptDir + "/llm-monitor.py", "--interval", String(root.refreshSetting)]
+    command: ["python3", root.scriptDir + "/llm-monitor.py",
+      "--interval", String(root.refreshSetting),
+      "--list-interval", String(root.apiPollSetting)]
     running: true
     stdinEnabled: true
     property bool ready: false
-    onStarted: { ready = true; root.sendInterval() }
+    onStarted: { ready = true; root.sendInterval(); root.sendApiPollInterval() }
     stdout: SplitParser {
       onRead: function(line) {
         try {

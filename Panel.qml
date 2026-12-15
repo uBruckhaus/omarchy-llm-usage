@@ -412,6 +412,63 @@ Panel {
                 }
               }
 
+              // How often model lists are asked from local runtime HTTP APIs, or Off
+              // to skip all local HTTP requests and port probes (BarWidget.apiPollSetting).
+              Column {
+                width: parent.width
+                spacing: Style.space(4)
+                Row {
+                  spacing: Style.space(10)
+                  Text {
+                    id: apiPollLabel
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: root.settingsLabelWidth
+                    textFormat: Text.PlainText
+                    text: root.t("apiPollInterval")
+                    wrapMode: Text.WordWrap
+                    color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                  }
+                  CompactDropdown {
+                    id: apiPollPicker
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: fitWidth
+                    fontSize: Style.font.caption
+                    rowHeight: apiPollLabel.implicitHeight + Style.space(6)
+                    popupRowHeight: apiPollLabel.implicitHeight + Style.space(8)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: (root.hostWidget ? root.hostWidget.apiPollChoices : [0, 30, 60, 120, 300, 600])
+                      .map(function(seconds) {
+                        return {
+                          value: String(seconds),
+                          label: seconds === 0 ? root.t("apiPollOff")
+                            : seconds >= 60 ? root.t("apiPollEveryMin", [Math.round(seconds / 60)])
+                            : root.t("refreshEvery", [seconds])
+                        }
+                      })
+                    value: String(root.hostWidget ? root.hostWidget.apiPollSetting : 60)
+                    onChanged: function(picked) {
+                      if (root.hostWidget) root.hostWidget.setApiPollInterval(Number(picked))
+                      apiPollPicker.value = Qt.binding(function() { return String(root.hostWidget ? root.hostWidget.apiPollSetting : 60) })
+                    }
+                  }
+                }
+                Text {
+                  x: root.settingsLabelWidth + Style.space(10)
+                  width: parent.width - x
+                  textFormat: Text.PlainText
+                  text: root.t("apiPollHint")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
               // Corners of the cards and controls; "Like windows" is Hyprland's rounding.
               Column {
                 width: parent.width

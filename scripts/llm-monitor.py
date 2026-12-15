@@ -36,6 +36,8 @@ import urllib.parse
 
 MIN_INTERVAL, MAX_INTERVAL = 1.0, 300.0
 DEFAULT_INTERVAL = 5.0
+MIN_LIST_INTERVAL, MAX_LIST_INTERVAL = 5.0, 3600.0
+DEFAULT_LIST_INTERVAL = 60.0
 
 
 def parse_interval(text, default=DEFAULT_INTERVAL):
@@ -48,6 +50,23 @@ def parse_interval(text, default=DEFAULT_INTERVAL):
     if not math.isfinite(value):
         return default
     return min(MAX_INTERVAL, max(MIN_INTERVAL, value))
+
+
+def parse_list_interval(text, default=DEFAULT_LIST_INTERVAL):
+    """Seconds between cached runtime model-list requests (5..3600 s), or 0.0
+    when runtime HTTP API polling is disabled; `default` for anything else."""
+    cleaned = str(text).strip().lower()[:16]
+    if cleaned in ("0", "0.0", "off", "false", "none"):
+        return 0.0
+    try:
+        value = float(cleaned)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    if value == 0:
+        return 0.0
+    return min(MAX_LIST_INTERVAL, max(MIN_LIST_INTERVAL, value))
 
 
 # Seconds between snapshots. The bar passes the user's "Refresh interval" with
@@ -157,9 +176,11 @@ def port_answered(port):
 
 
 def http_get(port, path, timeout=0.6):
-    """Body of a local GET, or None when it fails, exceeds HTTP_LIMIT or HTTP_DEADLINE,
-    `path` is longer than HTTP_PATH_LIMIT or holds anything but printable ASCII
-    (or the port is backing off after failed connections, see port_failed)."""
+    """Body of a local GET, or None when HTTP polling is disabled, it fails,
+    exceeds HTTP_LIMIT or HTTP_DEADLINE, `path` is longer than HTTP_PATH_LIMIT
+    or holds anything but printable ASCII (or the port is backing off)."""
+    if LIST_EVERY <= 0:
+        return None
     if not isinstance(path, str) or len(path) > HTTP_PATH_LIMIT or not PATH_RE.fullmatch(path):
         return None
     start = time.monotonic()
@@ -241,7 +262,9 @@ def quantity(value):
 
 def port_open(port):
     """Whether something listens on a local port (a TCP connect, no request);
-    False without trying while the port is backing off."""
+    False without trying while HTTP polling is disabled or the port is backing off."""
+    if LIST_EVERY <= 0:
+        return False
     now = time.monotonic()
     if port_waiting(port, now):
         return False
@@ -255,13 +278,13 @@ def port_open(port):
 
 
 # Model lists change only when a model is loaded or unloaded, so they are asked at
-# most every LIST_EVERY seconds, and right away when the runtime's processes
-# change (a server or runner started or ended) or its VRAM moves by
-# LIST_VRAM_STEP (a model loaded, unloaded or went to sleep), and when the panel
-# opens. LM Studio and Ollama log every request; asking them every snapshot
-# filled their logs (issue #1). A list that could not be read is asked again
-# after 2, 4, 8 … intervals, at most BACKOFF_MAX seconds.
-LIST_EVERY = 60.0
+# most every LIST_EVERY seconds (0 disables all runtime HTTP API polling), and
+# right away when the runtime's processes change (a server or runner started or
+# ended) or its VRAM moves by LIST_VRAM_STEP (a model loaded, unloaded or went to
+# sleep), and when the panel opens. LM Studio and Ollama log every request; asking
+# them every snapshot filled their logs (issue #1). A list that could not be read
+# is asked again after 2, 4, 8 … intervals, at most BACKOFF_MAX seconds.
+LIST_EVERY = parse_list_interval(os.environ.get("LLM_USAGE_LIST_INTERVAL", DEFAULT_LIST_INTERVAL))
 LIST_VRAM_STEP = 512 * 2**20
 _lists = {}  # (runtime, port, path) -> {"value", "next", "pids", "vram", "failures"}
 _refresh = {"due": False, "last": None}  # the panel asked for fresh figures (main())
@@ -284,7 +307,10 @@ def list_json(runtime, port, path, pids, vram, probe=False, now=None):
     `pids` (sorted tuple) and `vram` (bytes) describe the runtime's processes at
     this snapshot; `probe` checks the port with a plain connect first (LM Studio's
     daemon may run without its HTTP server). A change of processes or VRAM asks at
-    once, also past a port's backoff; a list that is merely due waits for it."""
+    once, also past a port's backoff; a list that is merely due waits for it.
+    Returns None without contacting the port when LIST_EVERY is 0 (disabled)."""
+    if LIST_EVERY <= 0:
+        return None
     clock = time.monotonic() if now is None else now
     key = (runtime, port, path)
     entry = _lists.get(key)
@@ -1615,11 +1641,15 @@ def encode(data):
 
 
 # The bar steers the collector through stdin, one short line each:
-#   "interval <seconds>"  the time between snapshots (1..300 s; the panel's
-#                         Refresh interval, or 2 s while the panel is open)
-#   "refresh"             fresh figures now: cached model lists and port backoff
-#                         are dropped and a snapshot follows at once (at most
-#                         every REFRESH_GAP seconds; the panel sends it on opening)
+#   "interval <seconds>"       the time between snapshots (1..300 s; the panel's
+#                              Refresh interval, or 2 s while the panel is open)
+#   "list-interval <seconds>"  the time between cached model-list requests
+#                              (5..3600 s), or 0 to disable all runtime HTTP API
+#                              requests and port probes
+#   "refresh"                  fresh figures now: cached model lists and port
+#                              backoff are dropped and a snapshot follows at once
+#                              (at most every REFRESH_GAP seconds; the panel sends
+#                              it on opening)
 # Anything else is ignored. Lines are short; a longer one is dropped unread.
 COMMAND_LIMIT = 64
 REFRESH_GAP = 5.0
@@ -1669,11 +1699,22 @@ class Commands:
 
 def apply_command(line, now=None):
     """Act on one command line; True when a snapshot should follow at once."""
-    global INTERVAL
+    global INTERVAL, LIST_EVERY
     now = time.monotonic() if now is None else now
     words = line.split()
     if len(words) == 2 and words[0] == "interval":
         INTERVAL = parse_interval(words[1], INTERVAL)
+        return False
+    if len(words) == 2 and words[0] == "list-interval":
+        previous = LIST_EVERY
+        LIST_EVERY = parse_list_interval(words[1], LIST_EVERY)
+        if LIST_EVERY != previous:
+            if LIST_EVERY <= 0 or previous <= 0:
+                _lists.clear()
+                _down.clear()
+            else:
+                for entry in _lists.values():
+                    entry["next"] = min(entry["next"], now + LIST_EVERY)
         return False
     if words == ["refresh"]:
         last = _refresh["last"]
@@ -1712,11 +1753,13 @@ def wait_until_next(commands, last):
 
 
 def main(argv=None):
-    global INTERVAL
+    global INTERVAL, LIST_EVERY
     argv = sys.argv[1:] if argv is None else argv
     once = "--once" in argv
     if "--interval" in argv[:-1]:
         INTERVAL = parse_interval(argv[argv.index("--interval") + 1], INTERVAL)
+    if "--list-interval" in argv[:-1]:
+        LIST_EVERY = parse_list_interval(argv[argv.index("--list-interval") + 1], LIST_EVERY)
     commands = None
     if not once:
         try:
