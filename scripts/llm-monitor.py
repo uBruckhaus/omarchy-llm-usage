@@ -10,6 +10,7 @@ name: LM Studio's engine is also called `llama-server`.
 - Ollama            ollama serve / ollama runner
 - LM Studio         the lm-studio daemon and its bundled engines (~/.lmstudio)
 - vLLM              `vllm serve` / vllm.entrypoints and its VLLM::* engine processes
+- Strata            `serve.server` and its `strata` / `strata-*` `--serve` engine processes
 
 Per-process GPU memory comes from DRM fdinfo (drm-memory-vram), deduplicated by
 drm-client-id, on AMD GPUs, or from NVML (libnvidia-ml.so.1, loaded in-process
@@ -75,9 +76,9 @@ INTERVAL = parse_interval(os.environ.get("LLM_USAGE_INTERVAL", DEFAULT_INTERVAL)
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 CPUS = os.cpu_count() or 1
-PORTS = {"llamacpp": 8080, "ollama": 11434, "lmstudio": 1234, "vllm": 8000}  # vllm: --port wins
-NAMES = {"llamacpp": "llama.cpp", "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM"}
-RUNTIMES = ("llamacpp", "ollama", "lmstudio", "vllm")
+PORTS = {"llamacpp": 8080, "ollama": 11434, "lmstudio": 1234, "vllm": 8000, "strata": 8080}  # vllm, strata: --port wins
+NAMES = {"llamacpp": "llama.cpp", "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM", "strata": "Strata"}
+RUNTIMES = ("llamacpp", "ollama", "lmstudio", "vllm", "strata")
 
 
 def read(path, default=""):
@@ -735,6 +736,13 @@ def trusted(pid):
 LLAMACPP_TOOLS = ("llama-tts", "llama-cli", "llama-mtmd-cli", "llama-run", "llama-simple")
 
 
+def _proc_exe(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
 def classify(pid, comm, cmdline):
     # Several runtimes ship an engine called llama-server (Ollama 0.3x, LM Studio),
     # so the owning systemd unit and the executable path decide, not the name.
@@ -748,6 +756,18 @@ def classify(pid, comm, cmdline):
     # vLLM renames its engine and worker processes to VLLM::EngineCore, VLLM::Worker...
     if comm.lower().startswith("vllm") or re.search(r"\bvllm(\s+serve\b|\.entrypoints)", cmdline):
         return "vllm"
+    # Strata engine binaries (`strata`, `strata-hy4`, `strata-ling32`, ...; comm is cut to 15 chars).
+    # Require --serve or the components folder so /usr/bin/strata (file manager) and CLI commands stay excluded.
+    if comm == "strata" or comm.startswith("strata-"):
+        if (re.search(r"(?:^|\s)--serve(?:\s|$)", cmdline)
+                or "/strata/components/" in cmdline
+                or "/strata/components/" in _proc_exe(pid)):
+            return "strata"
+    # Strata HTTP server (`python -m serve.server` or `serve/server.py`).
+    # Require explicit Strata evidence (path or argument), never a bare `--engine` flag.
+    if comm.startswith("python") and re.search(r"(?:^|\s)(?:-m\s+serve\.server|[^\s]*serve/server\.py)(?:\s|$)", cmdline):
+        if "strata" in cmdline.lower() or "/strata/" in _proc_exe(pid).lower():
+            return "strata"
     return None
 
 
@@ -760,13 +780,15 @@ def process_table():
         pid = entry.name
         comm = read(f"/proc/{pid}/comm").strip()
         maybe_vllm = comm.lower().startswith("vllm") or comm.startswith("python")
+        maybe_strata = comm == "strata" or comm.startswith("strata-")
         if (comm not in ("llama-server", "ollama") + LLAMACPP_TOOLS
-                and not comm.startswith("lm-studio") and not maybe_vllm):
+                and not comm.startswith("lm-studio") and not maybe_vllm and not maybe_strata):
             continue
         if not trusted(pid):
             continue
         cmdline = read(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
-        if comm.startswith("python") and "vllm" not in cmdline:
+        if (comm.startswith("python") and "vllm" not in cmdline
+                and "serve.server" not in cmdline and "serve/server.py" not in cmdline):
             continue
         runtime = classify(pid, comm, cmdline)
         if runtime:
@@ -876,8 +898,41 @@ def client_label(pid):
     return clean(comm, 40) or None
 
 
-def clients_by_port():
-    wanted = {port: runtime for runtime, port in PORTS.items()}
+def _has_strata_server(processes):
+    return any("serve.server" in cmdline or "serve/server.py" in cmdline for _, _, cmdline in processes)
+
+
+def _port_listened_by(port, pids):
+    """True when a LISTEN socket on `port` belongs to one of `pids`."""
+    if not pids:
+        return False
+    hex_port = f"{int(port):04X}"
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read(table).splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":  # LISTEN
+                continue
+            if parts[1].rsplit(":", 1)[-1].upper() == hex_port:
+                inodes.add(parts[9])
+    if not inodes:
+        return False
+    owners = socket_owners()
+    return any(owners.get(inode) in pids for inode in inodes)
+
+
+def clients_by_port(running=None):
+    wanted = {}
+    for runtime, port in PORTS.items():
+        if running is not None and runtime not in running:
+            continue
+        if runtime == "strata" and isinstance(running, dict) and running.get("strata") and not _has_strata_server(running["strata"]):
+            continue
+        if port in wanted and isinstance(running, dict) and running.get(runtime):
+            if _port_listened_by(port, {pid for pid, _, _ in running[runtime]}):
+                wanted[port] = runtime
+        else:
+            wanted[port] = runtime
     inodes = {}
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         for line in read(table).splitlines()[1:]:
@@ -1160,10 +1215,10 @@ def tool_clients(processes):
     return found
 
 
-def llamacpp_models(processes, fetch_models=None):
+def llamacpp_models(processes, fetch_models=None, poll_http=True):
     tools = [(pid, cmdline) for pid, comm, cmdline in processes if comm in LLAMACPP_TOOLS]
     processes = [process for process in processes if process[1] not in LLAMACPP_TOOLS]
-    models = [] if not processes else llamacpp_server_models(processes, fetch_models)
+    models = [] if not processes else llamacpp_server_models(processes, fetch_models, poll_http=poll_http)
     for _, cmdline in tools:
         name = model_from_cmdline(cmdline)
         if name and all(model["name"] != name for model in models):
@@ -1259,8 +1314,17 @@ def model_of_argv(argv):
     return clean(name) if name else ""
 
 
-def llamacpp_server_models(processes, fetch_models=None):
+def llamacpp_server_models(processes, fetch_models=None, poll_http=True):
     models = []
+    if not poll_http:
+        for pid, _, _ in processes:
+            argv = server_argv(pid)
+            name = model_of_argv(argv)
+            if name:
+                ctx, _ = server_settings(argv[1:], proc_env(pid))
+                models.append({"name": name, "state": "loaded", "context": ctx})
+        forget_models("llamacpp", {model["name"] for model in models})
+        return models
     # A router runs without a model of its own and answers /models itself; a
     # single-model server would count /models as a request and never sleep, so
     # it is not asked (its model comes from its command line below).
@@ -1454,6 +1518,213 @@ def vllm_models(processes, fetch_models=None):
     return models
 
 
+def strata_port(processes):
+    """The API port from Strata's serve.server command line (default 8080)."""
+    def find(procs):
+        for _, _, cmdline in procs:
+            ports = [int(match.group(1)) for match in re.finditer(r"--port[=\s]+(\d{1,5})(?!\d)", cmdline[:65536])]
+            ports = [port for port in ports if 1 <= port <= 65535]
+            if ports:
+                return ports[-1]
+        return None
+    servers = [p for p in processes if "serve.server" in p[2] or "serve/server.py" in p[2]]
+    if servers:
+        return find(servers) or 8080
+    return find(processes) or 8080
+
+
+def strata_model_from_cmdline(processes):
+    """Fallback model name from Strata's command line (pure string, no file I/O).
+
+    Only returned when a Strata engine process is running so a bare server with
+    no loaded model does not falsely claim one when Runtime API polling is off.
+    """
+    engines = [(pid, comm, cmdline) for pid, comm, cmdline in processes
+               if comm == "strata" or comm.startswith("strata-")]
+    if not engines:
+        return ""
+    for _, _, cmdline in processes:
+        match = re.search(r"--config[=\s]+(\S+)", cmdline[:65536])
+        if match:
+            base = os.path.basename(match.group(1))
+            name = re.sub(r"\.json$", "", re.sub(r"^strata-", "", base))
+            cleaned = clean(name)
+            if cleaned:
+                return cleaned
+    # Only scan engine processes for -m/--model so Python's `-m serve.server` is never mistaken for a model.
+    for _, _, cmdline in engines:
+        name = model_from_cmdline(cmdline[:65536])
+        if name:
+            return name
+    return ""
+
+
+def _strata_slots(port):
+    """Context fill and activity from Strata's llama.cpp-compatible /slots endpoint."""
+    raw = http_json(port, "/slots")
+    slots = [slot for slot in raw[:64] if isinstance(slot, dict)] if isinstance(raw, list) else []
+    if not slots:
+        return {}
+    used = max((quantity(slot.get("n_prompt_tokens")) or 0) for slot in slots)
+    sizes = [quantity(slot.get("n_ctx")) or 0 for slot in slots]
+    size = max(sizes) or None
+    generating = any(bool(slot.get("is_processing")) for slot in slots)
+    out = {"context_used": min(MAX_QUANTITY, used), "generating": generating}
+    if size:
+        out["context"] = min(MAX_QUANTITY, size)
+    return out
+
+
+def _strata_recent_speeds(state, recent):
+    """Accumulate finished-request decode speeds from /v1/telemetry recent[], deduplicated."""
+    if not isinstance(recent, list):
+        return
+    seen = state.setdefault("seen", [])
+    rows = [row for row in recent[:50] if isinstance(row, dict)]
+    for row in reversed(rows):
+        out_toks = quantity(row.get("output_tokens"))
+        dec_ms = finite(row.get("decode_ms"))
+        if not out_toks or dec_ms is None or not 0.001 <= dec_ms <= 86_400_000:
+            continue
+        rid = clean(row.get("id"), 64)
+        rtime = finite(row.get("time"))
+        dedupe = ("id", rid) if rid else ("row", rtime, out_toks, round(dec_ms, 3))
+        if dedupe in seen:
+            continue
+        seen.append(dedupe)
+        if len(seen) > 128:
+            del seen[:-128]
+        speed_add(state, out_toks, dec_ms / 1000.0)
+
+
+def strata_models(processes, fetch_models=None, poll_http=True):
+    """Model, context usage and generation speed of a Strata server.
+
+    Prefers the read-only /v1/telemetry v1 endpoint, reading /slots in solo mode
+    (when work.slots is empty) for context usage and busy state. Falls back to
+    cached /v1/models + /slots for older Strata servers, and to the engine
+    command line when Runtime API polling is disabled.
+    """
+    port = PORTS["strata"]
+    if not poll_http or (processes and not _has_strata_server(processes)):
+        name = strata_model_from_cmdline(processes)
+        models = [{"name": name, "state": "loaded", "context": None}] if name else []
+        forget_models("strata", {m["name"] for m in models})
+        return models
+    tel = http_json(port, "/v1/telemetry")
+    if isinstance(tel, dict) and isinstance(tel.get("model"), dict):
+        model_info = tel["model"]
+        name = clean(model_info.get("id"))
+        loaded = model_info.get("loaded")
+        state_name = "sleeping" if loaded is False else "loaded"
+        context = quantity(model_info.get("context"))
+        work = tel.get("work") if isinstance(tel.get("work"), dict) else {}
+        rates = tel.get("rates") if isinstance(tel.get("rates"), dict) else {}
+        inst = tel.get("instance") if isinstance(tel.get("instance"), dict) else {}
+        instance_key = (clean(inst.get("id"), 64), finite(inst.get("boot_time")))
+        ans_rate = finite(rates.get("answer_tok_s"))
+        context_used = None
+        generating = False
+        if loaded is not False:
+            raw_slots = [slot for slot in (work.get("slots") if isinstance(work.get("slots"), list) else [])[:64]
+                         if isinstance(slot, dict)]
+            if raw_slots:
+                active_tokens, idle_tokens = [], []
+                for slot in raw_slots:
+                    if slot.get("state") in ("reading", "decoding"):
+                        active_tokens.append((quantity(slot.get("prompt_tokens")) or 0)
+                                             + (quantity(slot.get("generated")) or 0))
+                    else:
+                        idle_tokens.append(quantity(slot.get("held_tokens")) or 0)
+                if active_tokens:
+                    generating = True
+                    context_used = max(active_tokens)
+                elif idle_tokens:
+                    context_used = max(idle_tokens)
+            else:
+                slot_info = _strata_slots(port)
+                if slot_info:
+                    context_used = slot_info.get("context_used")
+                    context = context or slot_info.get("context")
+                    generating = bool(slot_info.get("generating"))
+            if (quantity(work.get("active")) or 0) > 0 or (ans_rate is not None and 0 < ans_rate <= 1e6):
+                generating = True
+            if context_used is not None:
+                context_used = min(context, context_used) if context else min(MAX_QUANTITY, context_used)
+
+        speed_key = name or str(port)
+        state = speed_state(("strata", speed_key))
+        prev_inst = state.get("instance")
+        now_t = time.monotonic()
+        counter = quantity(rates.get("output_tokens_server_counter"))
+        previous = state["counters"]
+        inst_changed = instance_key != ("", None) and prev_inst is not None and prev_inst != instance_key
+        counter_reset = previous is not None and counter is not None and counter < previous[0]
+        if inst_changed or counter_reset:
+            state.update(rates=[], tokens=0.0, seconds=0.0, counters=None, seen=[], server_avg=None)
+            previous = None
+        if instance_key != ("", None):
+            state["instance"] = instance_key
+
+        _strata_recent_speeds(state, tel.get("recent"))
+
+        state["now"] = None
+        if generating:
+            if ans_rate is not None and 0 < ans_rate <= 1e6:
+                state["now"] = ans_rate
+            elif previous and counter is not None and counter > previous[0] and now_t > previous[1]:
+                derived = (counter - previous[0]) / max(0.001, now_t - previous[1])
+                if 0 < derived <= 1e6:
+                    state["now"] = derived
+        if counter is not None:
+            state["counters"] = (counter, now_t)
+
+        model = {"name": name, "state": state_name, "context": context,
+                 "generating": generating, "speed": speed_report(state)}
+        if context_used is not None and state_name != "sleeping":
+            model["context_used"] = context_used
+        models = [model] if name or state_name == "loaded" else []
+        forget_models("strata", {speed_key} if models else set())
+        return models
+
+    # Legacy fallback (older Strata without /v1/telemetry, auth-protected telemetry, or Runtime API off).
+    data = fetch_models() if fetch_models else http_json(port, "/v1/models")
+    models = []
+    for row in listed(data, "data"):
+        if row.get("alias_of"):
+            continue
+        arch = row.get("architecture") if isinstance(row.get("architecture"), dict) else {}
+        out_mods = arch.get("output_modalities")
+        if isinstance(out_mods, list) and "image" in out_mods and "text" not in out_mods:
+            continue
+        status = row.get("status") if isinstance(row.get("status"), dict) else {}
+        status_val = status.get("value")
+        state_name = "sleeping" if status_val == "unloaded" else "loaded"
+        limit = row.get("limit") if isinstance(row.get("limit"), dict) else {}
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        context = quantity(limit.get("context")) or quantity(meta.get("n_ctx"))
+        models.append({"name": clean(row.get("id")), "state": state_name, "context": context})
+        if len(models) >= MAX_MODELS:
+            break
+    if any(model["state"] == "loaded" for model in models):
+        slot_info = _strata_slots(port)
+        if slot_info:
+            for model in models:
+                if model["state"] == "loaded":
+                    ctx = model.get("context") or slot_info.get("context")
+                    used = slot_info.get("context_used")
+                    model.update(context=ctx, generating=bool(slot_info.get("generating")))
+                    if used is not None:
+                        model["context_used"] = min(ctx, used) if ctx else used
+                    break
+    if not models:
+        name = strata_model_from_cmdline(processes)
+        if name:
+            models.append({"name": name, "state": "loaded", "context": None})
+    forget_models("strata", {m["name"] for m in models})
+    return models
+
+
 UNIT_DIRS = ("~/.config/systemd/user", "/etc/systemd/user", "/usr/lib/systemd/user",
              "/etc/systemd/system", "/usr/lib/systemd/system")
 INSTALL_HINTS = {
@@ -1461,6 +1732,13 @@ INSTALL_HINTS = {
     "ollama": {"commands": ("ollama",), "units": ("ollama.service",)},
     "lmstudio": {"commands": ("lms", "lm-studio"), "paths": ("~/.lmstudio",)},
     "vllm": {"commands": ("vllm",), "units": ("vllm.service",), "module": "vllm"},
+    # Never check "strata" on PATH: /usr/bin/strata can be an unrelated file manager.
+    "strata": {
+        "units": ("strata.service",),
+        "paths": ("~/.local/share/strata/terminal", "~/.local/share/strata/components",
+                  "~/.local/share/strata/install", "~/.strata"),
+        "xdg_data_paths": ("strata/terminal", "strata/components", "strata/install"),
+    },
 }
 _installed = {"next": None, "found": {}}
 
@@ -1476,12 +1754,15 @@ def installed_runtimes(every=60.0):
     if _installed["next"] is not None and now < _installed["next"]:
         return _installed["found"]
     _installed["next"] = now + every
+    xdg_data = os.environ.get("XDG_DATA_HOME", "")
     found = {}
     for runtime, hints in INSTALL_HINTS.items():
         hit = any(shutil.which(command) for command in hints.get("commands", ()))
         hit = hit or any(os.path.exists(os.path.expanduser(f"{folder}/{unit}"))
                          for unit in hints.get("units", ()) for folder in UNIT_DIRS)
         hit = hit or any(os.path.exists(os.path.expanduser(path)) for path in hints.get("paths", ()))
+        if not hit and xdg_data.startswith("/"):
+            hit = any(os.path.exists(os.path.join(xdg_data, rel)) for rel in hints.get("xdg_data_paths", ()))
         if not hit and hints.get("module"):
             try:
                 hit = importlib.util.find_spec(hints["module"]) is not None
@@ -1533,9 +1814,10 @@ def snapshot():
     _last_time = now
     take_refresh()
     groups = process_table()
-    # Back to the default once vLLM has stopped, so its old port is not traced.
+    # Back to the default once vLLM or Strata has stopped, so its old port is not traced.
     PORTS["vllm"] = vllm_port(groups["vllm"]) if groups.get("vllm") else 8000
-    clients = clients_by_port() if groups else {}
+    PORTS["strata"] = strata_port(groups["strata"]) if groups.get("strata") else 8080
+    clients = clients_by_port(groups) if groups else {}
     for label in tool_clients(groups.get("llamacpp", [])):
         if label not in clients.setdefault("llamacpp", []):
             clients["llamacpp"].append(label)
@@ -1573,11 +1855,22 @@ def snapshot():
             if not processes:
                 models = []
             elif runtime == "llamacpp":
-                models = llamacpp_models(processes, cached("/models"))
+                poll_llama = True
+                if "strata" in groups and port == PORTS["strata"] and _has_strata_server(groups["strata"]):
+                    strata_owns = _port_listened_by(port, {pid for pid, _, _ in groups["strata"]})
+                    llama_owns = _port_listened_by(port, {pid for pid, _, _ in processes})
+                    if strata_owns and not llama_owns:
+                        poll_llama = False
+                models = llamacpp_models(processes, cached("/models"), poll_http=poll_llama)
             elif runtime == "ollama":
                 models = ollama_models(cached("/api/ps"))
             elif runtime == "vllm":
                 models = vllm_models(processes, cached("/v1/models"))
+            elif runtime == "strata":
+                poll_strata = True
+                if "llamacpp" in groups and port == PORTS["llamacpp"]:
+                    poll_strata = _port_listened_by(port, {pid for pid, _, _ in processes})
+                models = strata_models(processes, cached("/v1/models"), poll_http=poll_strata)
             else:
                 models = lmstudio_models(processes, cached("/api/v1/models", probe=True))
         except Exception:  # a reply of an unexpected shape: no model details this time

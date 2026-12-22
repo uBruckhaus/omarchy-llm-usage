@@ -236,7 +236,7 @@ class SnapshotTest(Base):
     def test_snapshots_reuse_the_list(self):
         patches = [mock.patch.object(mon, name, value) for name, value in (
             ("process_table", lambda: {"lmstudio": [(999999999, "lm-studio", "lm-studio")]}),
-            ("clients_by_port", lambda: {}), ("tool_clients", lambda _p: []),
+            ("clients_by_port", lambda *_a: {}), ("tool_clients", lambda _p: []),
             ("NVML_GPU", None),
             ("gpu_stats", lambda: {}), ("other_gpu_apps", lambda _pids, nvml_procs=None: []),
             ("installed_runtimes", lambda: {}), ("system_stats", lambda: {}))]

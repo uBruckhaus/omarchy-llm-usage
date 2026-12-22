@@ -59,32 +59,105 @@ class FreeGpu(unittest.TestCase):
         return result.returncode, title, body, calls
 
     def test_nothing_running(self):
-        code, title, _, calls = self.run_script(ACTIVE_llama_server=3, ACTIVE_ollama=4, ACTIVE_vllm=3)
+        code, title, _, calls = self.run_script(ACTIVE_llama_server=3, ACTIVE_ollama=4, ACTIVE_vllm=3, ACTIVE_strata=3)
         self.assertEqual(code, 0)
         self.assertEqual(title, "Nothing to free")
         self.assertFalse([call for call in calls if "stop" in call])
 
     def test_query_failure_is_not_nothing_running(self):
-        code, title, body, calls = self.run_script(ACTIVE_llama_server=1, ACTIVE_ollama=1, ACTIVE_vllm=1)
+        code, title, body, calls = self.run_script(ACTIVE_llama_server=1, ACTIVE_ollama=1, ACTIVE_vllm=1, ACTIVE_strata=1)
         self.assertNotEqual(code, 0)
         self.assertNotEqual(title, "Nothing to free")
         self.assertIn("Could not check", body)
-        for unit in ("llama-server", "ollama", "vllm"):
+        for unit in ("llama-server", "ollama", "vllm", "strata"):
             self.assertIn(unit, body)
         self.assertFalse([call for call in calls if "stop" in call])
 
     def test_partial_query_failure(self):
-        code, title, body, calls = self.run_script(ACTIVE_llama_server=0, ACTIVE_ollama=1, ACTIVE_vllm=4)
+        code, title, body, calls = self.run_script(ACTIVE_llama_server=0, ACTIVE_ollama=1, ACTIVE_vllm=4, ACTIVE_strata=3)
         self.assertNotEqual(code, 0)
         self.assertIn("Stopped: llama-server", body)
         self.assertIn("Could not check: ollama", body)
         self.assertEqual([call for call in calls if "stop" in call], ["--user stop llama-server.service"])
 
     def test_active_unit_is_stopped(self):
-        code, title, body, _ = self.run_script(ACTIVE_llama_server=0, ACTIVE_ollama=3, ACTIVE_vllm=3)
+        code, title, body, _ = self.run_script(ACTIVE_llama_server=0, ACTIVE_ollama=3, ACTIVE_vllm=3, ACTIVE_strata=3)
         self.assertEqual(code, 0)
         self.assertEqual(title, "GPU memory freed")
         self.assertIn("llama-server", body)
+
+    def test_active_strata_unit_is_stopped(self):
+        code, title, body, calls = self.run_script(ACTIVE_llama_server=3, ACTIVE_ollama=3, ACTIVE_vllm=3, ACTIVE_strata=0)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "GPU memory freed")
+        self.assertIn("strata", body)
+        self.assertEqual([call for call in calls if "stop" in call], ["--user stop strata.service"])
+
+    def test_strata_launch_stop_is_verified_and_own_user_only(self):
+        strata_bin = os.path.join(self.dir, "strata", "terminal", "current", "bin", "strata")
+        os.makedirs(os.path.dirname(strata_bin), exist_ok=True)
+        with open(strata_bin, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_DIR/strata.args"\nexit 0\n')
+        os.chmod(strata_bin, 0o755)
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$@" >> "$STUB_DIR/pgrep.args"\n'
+                         'case "$*" in *serve*server*) [ "$1" = "-u" ] && [ "$2" = "$(id -u)" ] && exit 0 ;; esac\n'
+                         'exit 1\n')
+        code, title, body, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "GPU memory freed")
+        self.assertIn("Strata", body)
+        with open(os.path.join(self.dir, "strata.args")) as handle:
+            self.assertEqual(handle.read().splitlines(), ["launch", "--stop"])
+
+    def test_strata_script_server_form_is_stopped(self):
+        strata_bin = os.path.join(self.dir, "strata", "terminal", "current", "bin", "strata")
+        os.makedirs(os.path.dirname(strata_bin), exist_ok=True)
+        with open(strata_bin, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_DIR/strata.args"\nexit 0\n')
+        os.chmod(strata_bin, 0o755)
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\n'
+                         '[ "$1" = "-u" ] && [ "$2" = "$(id -u)" ] && [ "$3" = "-f" ] || exit 1\n'
+                         'python3 -c "import re,sys; sys.exit(0 if re.search(sys.argv[1], sys.argv[2]) else 1)" '
+                         '"$4" "python3 terminal/serve/server.py --config strata-q2_0.json"\n')
+        code, title, body, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "GPU memory freed")
+        self.assertIn("Strata", body)
+        with open(os.path.join(self.dir, "strata.args")) as handle:
+            self.assertEqual(handle.read().splitlines(), ["launch", "--stop"])
+
+    def test_unrelated_engine_flag_does_not_trigger_strata_stop(self):
+        strata_bin = os.path.join(self.dir, "strata", "terminal", "current", "bin", "strata")
+        os.makedirs(os.path.dirname(strata_bin), exist_ok=True)
+        with open(strata_bin, "w") as handle:
+            handle.write('#!/bin/sh\necho WRONG > "$STUB_DIR/strata.args"\nexit 0\n')
+        os.chmod(strata_bin, 0o755)
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\n'
+                         '[ "$1" = "-u" ] && [ "$2" = "$(id -u)" ] && [ "$3" = "-f" ] || exit 1\n'
+                         'python3 -c "import re,sys; sys.exit(0 if re.search(sys.argv[1], sys.argv[2]) else 1)" '
+                         '"$4" "python3 -m serve.server --engine other --port 8080"\n')
+        code, title, _, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "Nothing to free")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "strata.args")))
+
+    def test_strata_symlink_escape_is_refused(self):
+        outside = os.path.join(self.dir, "evil-strata")
+        with open(outside, "w") as handle:
+            handle.write('#!/bin/sh\necho PWNED > "$STUB_DIR/pwned"\nexit 0\n')
+        os.chmod(outside, 0o755)
+        strata_bin_dir = os.path.join(self.dir, "strata", "terminal", "current", "bin")
+        os.makedirs(strata_bin_dir, exist_ok=True)
+        os.symlink(outside, os.path.join(strata_bin_dir, "strata"))
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\ncase "$*" in *serve*server*) exit 0 ;; esac\nexit 1\n')
+        code, title, _, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "Nothing to free")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "pwned")))
 
     def test_starting_unit_is_stopped(self):
         code, title, body, calls = self.run_script(ACTIVE_llama_server=3, STATE_llama_server="activating",
