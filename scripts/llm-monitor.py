@@ -876,7 +876,7 @@ def socket_owners():
                 except OSError:
                     continue
                 if target.startswith("socket:["):
-                    owners[target[8:-1]] = pid
+                    owners.setdefault(target[8:-1], set()).add(pid)
         except OSError:
             continue
     return owners
@@ -918,7 +918,14 @@ def _port_listened_by(port, pids):
     if not inodes:
         return False
     owners = socket_owners()
-    return any(owners.get(inode) in pids for inode in inodes)
+    for inode in inodes:
+        held = owners.get(inode)
+        if not held:
+            continue
+        held_pids = {held} if isinstance(held, str) else set(held)
+        if held_pids & pids:
+            return True
+    return False
 
 
 def clients_by_port(running=None):
@@ -947,10 +954,13 @@ def clients_by_port(running=None):
     owners = socket_owners()
     found = {}
     for inode, runtime in inodes.items():
-        pid = owners.get(inode)
-        label = client_label(pid) if pid and trusted(pid) else None
-        if label and label not in found.setdefault(runtime, []):
-            found[runtime].append(label)
+        held = owners.get(inode)
+        if not held:
+            continue
+        for pid in ([held] if isinstance(held, str) else sorted(held)):
+            label = client_label(pid) if pid and trusted(pid) else None
+            if label and label not in found.setdefault(runtime, []):
+                found[runtime].append(label)
     return found
 
 
@@ -1649,6 +1659,33 @@ def strata_models(processes, fetch_models=None, poll_http=True):
                     generating = bool(slot_info.get("generating"))
             if (quantity(work.get("active")) or 0) > 0 or (ans_rate is not None and 0 < ans_rate <= 1e6):
                 generating = True
+            # With --batch N, a single request takes Strata's solo path while all batch slots stay idle/0;
+            # read the active request (plus counter delta) or the most recent completed request instead.
+            if not context_used:
+                raw_reqs = [row for row in (work.get("requests") if isinstance(work.get("requests"), list) else [])[:50]
+                            if isinstance(row, dict)]
+                if raw_reqs:
+                    totals = tel.get("totals") if isinstance(tel.get("totals"), dict) else {}
+                    totals_out = quantity(totals.get("output_tokens"))
+                    counter_val = quantity(rates.get("output_tokens_server_counter"))
+                    in_flight = (counter_val - totals_out) if (
+                        counter_val is not None and totals_out is not None
+                        and counter_val >= totals_out and len(raw_reqs) == 1
+                    ) else 0
+                    req_max = max(
+                        ((quantity(row.get("prompt_tokens")) or 0)
+                         + (quantity(row.get("generated")) if quantity(row.get("generated")) is not None else in_flight)
+                         for row in raw_reqs),
+                        default=0,
+                    )
+                    if req_max > 0:
+                        context_used = req_max
+                        generating = True
+                elif isinstance(tel.get("recent"), list) and tel["recent"] and isinstance(tel["recent"][0], dict):
+                    last_req = tel["recent"][0]
+                    last_used = (quantity(last_req.get("prompt_tokens")) or 0) + (quantity(last_req.get("output_tokens")) or 0)
+                    if last_used > 0:
+                        context_used = last_used
             if context_used is not None:
                 context_used = min(context, context_used) if context else min(MAX_QUANTITY, context_used)
 
@@ -1859,8 +1896,7 @@ def snapshot():
                 if "strata" in groups and port == PORTS["strata"] and _has_strata_server(groups["strata"]):
                     strata_owns = _port_listened_by(port, {pid for pid, _, _ in groups["strata"]})
                     llama_owns = _port_listened_by(port, {pid for pid, _, _ in processes})
-                    if strata_owns and not llama_owns:
-                        poll_llama = False
+                    poll_llama = llama_owns and not strata_owns
                 models = llamacpp_models(processes, cached("/models"), poll_http=poll_llama)
             elif runtime == "ollama":
                 models = ollama_models(cached("/api/ps"))
@@ -1869,7 +1905,9 @@ def snapshot():
             elif runtime == "strata":
                 poll_strata = True
                 if "llamacpp" in groups and port == PORTS["llamacpp"]:
-                    poll_strata = _port_listened_by(port, {pid for pid, _, _ in processes})
+                    llama_owns = _port_listened_by(port, {pid for pid, _, _ in groups["llamacpp"]})
+                    strata_owns = _port_listened_by(port, {pid for pid, _, _ in processes})
+                    poll_strata = strata_owns and not llama_owns
                 models = strata_models(processes, cached("/v1/models"), poll_http=poll_strata)
             else:
                 models = lmstudio_models(processes, cached("/api/v1/models", probe=True))

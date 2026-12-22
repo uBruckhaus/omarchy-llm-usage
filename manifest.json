@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "ubruckhaus.llm-usage",
   "name": "LLM Monitor",
-  "version": "0.7.9",
+  "version": "0.7.10",
   "author": "uBruckhaus",
-  "description": "Local LLM monitor for the bar (AMD and NVIDIA GPUs): shows when llama.cpp, Ollama, LM Studio, vLLM or Strata holds a model on the GPU, how full its context and output buffers are (green to red), the GPU memory split, load, CPU, RAM and clients per runtime.",
+  "description": "Local LLM monitor for the Omarchy bar (AMD & NVIDIA GPUs): shows when llama.cpp, Ollama, LM Studio, vLLM or Strata holds a model on the GPU, context & output buffer fill (green to red), live/min/avg/max tok/s, GPU memory split, load, CPU, RAM and active clients. Includes configurable refresh & Runtime API polling (or Off), 8 languages, and one-click Free GPU memory.",
   "kinds": [
     "bar-widget"
   ],

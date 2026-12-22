@@ -159,6 +159,37 @@ class FreeGpu(unittest.TestCase):
         self.assertEqual(title, "Nothing to free")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "pwned")))
 
+    def test_strata_group_or_world_writable_path_is_refused(self):
+        strata_bin = os.path.join(self.dir, "strata", "terminal", "current", "bin", "strata")
+        os.makedirs(os.path.dirname(strata_bin), exist_ok=True)
+        with open(strata_bin, "w") as handle:
+            handle.write('#!/bin/sh\necho PWNED > "$STUB_DIR/pwned"\nexit 0\n')
+        os.chmod(strata_bin, 0o755)
+        os.chmod(os.path.dirname(strata_bin), 0o777)
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\ncase "$*" in *serve*server*) exit 0 ;; esac\nexit 1\n')
+        code, title, _, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "Nothing to free")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "pwned")))
+
+    def test_strata_executes_resolved_path_not_symlink(self):
+        versioned = os.path.join(self.dir, "strata", "terminal", "0.1.90", "bin")
+        os.makedirs(versioned, exist_ok=True)
+        real_bin = os.path.join(versioned, "strata")
+        with open(real_bin, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$0" > "$STUB_DIR/strata.argv0"\nexit 0\n')
+        os.chmod(real_bin, 0o755)
+        os.symlink(os.path.join(self.dir, "strata", "terminal", "0.1.90"),
+                   os.path.join(self.dir, "strata", "terminal", "current"))
+        with open(os.path.join(self.dir, "pgrep"), "w") as handle:
+            handle.write('#!/bin/sh\ncase "$*" in *serve*server*) exit 0 ;; esac\nexit 1\n')
+        code, title, _, _ = self.run_script(XDG_DATA_HOME=self.dir)
+        self.assertEqual(code, 0)
+        self.assertEqual(title, "GPU memory freed")
+        with open(os.path.join(self.dir, "strata.argv0")) as handle:
+            self.assertEqual(handle.read().strip(), os.path.realpath(real_bin))
+
     def test_starting_unit_is_stopped(self):
         code, title, body, calls = self.run_script(ACTIVE_llama_server=3, STATE_llama_server="activating",
                                                    ACTIVE_ollama=3, STATE_ollama="failed")

@@ -423,6 +423,49 @@ class StrataSupportTests(unittest.TestCase):
         self.assertEqual(m2["speed"]["count"], 1)
         self.assertAlmostEqual(m2["speed"]["avg"], 80.0)
 
+    def test_solo_path_context_uses_active_request_and_recent_fallback(self):
+        mon = self.mon
+        active_tel = {
+            "model": {"id": "coder-iq1_m", "loaded": True, "context": 131072},
+            "work": {
+                "active": 1,
+                "slots": [{"slot": 0, "state": "idle", "held_tokens": 0},
+                          {"slot": 1, "state": "idle", "held_tokens": 0}],
+                "requests": [{"id": "r1", "state": "reading", "prompt_tokens": 500, "generated": None}],
+            },
+            "rates": {"answer_tok_s": 89.4, "output_tokens_server_counter": 847},
+            "totals": {"output_tokens": 789},
+        }
+        with mock.patch.object(mon, "http_json", return_value=active_tel):
+            m1 = mon.strata_models([])[0]
+        self.assertEqual(m1["context_used"], 558)
+        self.assertTrue(m1["generating"])
+
+        idle_tel = {
+            "model": {"id": "coder-iq1_m", "loaded": True, "context": 131072},
+            "work": {
+                "active": 0,
+                "slots": [{"slot": 0, "state": "idle", "held_tokens": 0}],
+                "requests": [],
+            },
+            "rates": {"answer_tok_s": None, "output_tokens_server_counter": 789},
+            "recent": [{"id": "r1", "prompt_tokens": 7438, "output_tokens": 381, "decode_ms": 4594.3}],
+        }
+        with mock.patch.object(mon, "http_json", return_value=idle_tel):
+            m2 = mon.strata_models([])[0]
+        self.assertEqual(m2["context_used"], 7819)
+        self.assertFalse(m2["generating"])
+
+    def test_shared_socket_inode_retains_all_pids(self):
+        mon = self.mon
+        tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" \
+              "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55555\n"
+        with mock.patch.object(mon, "read", side_effect=lambda p: tcp if p == "/proc/net/tcp" else ""), \
+             mock.patch.object(mon, "socket_owners", return_value={"55555": {"100", "200"}}):
+            self.assertTrue(mon._port_listened_by(8080, {"100"}))
+            self.assertTrue(mon._port_listened_by(8080, {"200"}))
+            self.assertFalse(mon._port_listened_by(8080, {"300"}))
+
 
 if __name__ == "__main__":
     unittest.main()

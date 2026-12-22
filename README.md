@@ -100,6 +100,6 @@ omarchy plugin validate .
 
 `PanelShot.qml`, `shot_save.py` (with `tests/test_shot_save.py`), `corners.js`, `KeyTextField.qml`, `CompactDropdown.qml`, `MorePlugins.qml` and the shared texts in `I18n.js` come from the author's shared plugin kit and are the same in his other panels.
 
-`preview.png` is a composed screenshot of the real panel while llama.cpp was generating for a coding agent (see `PREVIEW.md`).
+`preview.png` is a composed screenshot of the real panel while Strata was generating for a coding agent (see `PREVIEW.md`).
 
 Licensed under [MIT](LICENSE).
