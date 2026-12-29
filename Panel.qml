@@ -21,7 +21,7 @@ Panel {
   property var stats: ({})  // pushed by BarWidget on every snapshot
   readonly property var gpu: stats.gpu || ({})
   readonly property var system: stats.system || ({})
-  readonly property var runtimes: stats.runtimes || []
+  readonly property var runtimes: (stats.runtimes || []).filter(function(r) { return r.installed !== false })
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
@@ -43,7 +43,7 @@ Panel {
     return value >= 1000 ? (value / 1000).toFixed(value >= 10000 ? 0 : 1) + "k" : String(value)
   }
   function runtimeState(runtime) {
-    if (!runtime.running) return runtime.installed === false ? t("notInstalled") : t("stopped")
+    if (!runtime.running) return t("stopped")
     var resident = runtime.models.filter(function(model) { return model.state !== "sleeping" }).length
     if (resident) return tn("modelsLoaded", resident)
     if (runtime.models.length) return t("modelSleeping")
