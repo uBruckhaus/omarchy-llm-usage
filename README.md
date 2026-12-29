@@ -14,7 +14,7 @@ LLM Monitor is a small Omarchy bar widget for people who run local models with *
   - **Output buffer:** tokens of the reply being generated against its limit (`max_tokens` or the model's `n-predict`), with the share used. The last reply stays visible after it ends.
   - **GPU activity:** load, temperature and power, plus the **generation speed** of the loaded model: live tokens per second while it writes, and min / avg / max over the replies since the monitor started watching (llama.cpp with `--metrics`, vLLM, Strata). The average is weighted by tokens.
   - **System:** CPU and RAM.
-  - **Runtimes:** llama.cpp, Ollama, LM Studio, vLLM and Strata, each with state (not installed / stopped / running / model loaded / model sleeping), model name, context fill, VRAM, CPU, RAM and the programs currently connected (e.g. pi, Simple Recipes).
+  - **Runtimes:** llama.cpp, Ollama, LM Studio, vLLM and Strata, each with state (stopped / running / model loaded / model sleeping), model name, context fill, VRAM, CPU, RAM and the programs currently connected (e.g. pi, Simple Recipes).
   - **Free GPU memory** button and a **btop** shortcut.
 - **Right click:** opens btop.
 
@@ -65,7 +65,7 @@ A collector (`scripts/llm-monitor.py`) runs while the widget is loaded and strea
 - **GPU memory per runtime** comes from DRM `fdinfo` (`drm-resident-vram`) on AMD GPUs — so only memory that is really in VRAM is counted and requested-but-evicted memory is reported separately — or from NVML's compute/graphics process lists (deduplicated per PID) on NVIDIA GPUs.
 - **Context and output buffers.** llama.cpp: tokens from `/slots`, with the context counted once when the slots share a unified KV cache (llama.cpp's default when the number of slots is automatic) and added up when each slot has its own part. The collector starts no other program: up to 0.7.3 it projected the context's VRAM with `llama-fit-params` from the server's own directory, which the server's owner chooses, so since 0.7.4 the context and output buffers show tokens and percent only. vLLM: KV-cache fill from `/metrics` (`kv_cache_usage_perc`, pool size from `cache_config_info`); vLLM does not report a per-reply output limit, so it has no output-buffer row. Strata: model state, context capacity, batch slot usage, and decode speed from `/v1/telemetry` (with `/slots` for context usage in solo mode, and `/v1/models` + `/slots` as fallback for older servers). Ollama and LM Studio report only the configured context size.
 - **Replies are checked, not trusted.** Whatever answers on a runtime's port is size- and time-limited; numbers have to be finite and in range (a reply with `NaN`, `Infinity` or an overflowing `1e999` counts as no reply), so every snapshot stays valid JSON.
-- **Installed or not** is checked about once a minute (command on `PATH`, systemd unit, LM Studio's `~/.lmstudio`, the `vllm` Python package, or Strata's data folders under `~/.local/share/strata` / `$XDG_DATA_HOME/strata` and `~/.strata` — never `strata` on `PATH`, which can be an unrelated file manager), so a runtime you never installed shows *not installed* instead of *stopped*.
+- **Installed or not** is checked about once a minute (command on `PATH`, systemd unit, LM Studio's `~/.lmstudio`, the `vllm` Python package, or Strata's data folders under `~/.local/share/strata` / `$XDG_DATA_HOME/strata` and `~/.strata` — never `strata` on `PATH`, which can be an unrelated file manager), so a runtime you never installed is left out of the panel.
 
 ### Free GPU memory (the only action that changes runtime state)
 
